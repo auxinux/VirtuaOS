@@ -18,7 +18,7 @@ NODESOURCE_KEY_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
 NODESOURCE_KEYRING="/usr/share/keyrings/nodesource.gpg"
 KEY_TMP="$(mktemp -d)"
 trap 'rm -rf "${KEY_TMP}"' EXIT
-curl -fsSL --proto '=https' --retry 3 -o "${KEY_TMP}/key.asc" \
+curl -fsSL --proto '=https' --connect-timeout 20 --retry 5 --retry-all-errors --retry-delay 5 -o "${KEY_TMP}/key.asc" \
     "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
 GOT_FPR="$(gpg --homedir "${KEY_TMP}" --show-keys --with-colons "${KEY_TMP}/key.asc" 2>/dev/null \
            | awk -F: '$1=="pub"{p=1} p && $1=="fpr"{print $10; exit}')"
