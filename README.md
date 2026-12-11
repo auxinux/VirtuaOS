@@ -52,7 +52,10 @@ vos os upgrade              # applique la dernière release du canal (manifeste 
 
 ## Pare-feu
 
-Politique `INPUT DROP` ; ports ouverts : 22, 80, 443, 8441 + bridges invités.
+Politique `INPUT DROP` ; ports ouverts : 22, 80, 443, 8441 (et 3390-3489, consoles RDP des VM).
+Les bridges invités (`GUEST_IFACES` : VM, LXC, conteneurs) n'atteignent que le DHCP/DNS
+de l'hôte et ces ports publics ; `GUEST_TCP` / `GUEST_UDP` en ouvrent d'autres,
+`TRUSTED_IFACES` / `TRUSTED_SOURCES` donnent accès à tous les ports.
 Configuration : `/etc/virtuaos/firewall.conf` puis `sudo virtuaos-firewall apply`.
 
 
@@ -248,7 +251,10 @@ vos os upgrade              # apply the channel's latest release (signed manifes
 
 ## Firewall
 
-`INPUT DROP` policy; open ports: 22, 80, 443, 8441 + guest bridges.
+`INPUT DROP` policy; open ports: 22, 80, 443, 8441 (and 3390-3489, per-VM RDP consoles).
+Guest bridges (`GUEST_IFACES`: VMs, LXC, containers) only reach the host's DHCP/DNS
+and those public ports; `GUEST_TCP` / `GUEST_UDP` open more, `TRUSTED_IFACES` /
+`TRUSTED_SOURCES` allow every port.
 Configure `/etc/virtuaos/firewall.conf`, then `sudo virtuaos-firewall apply`.
 
 ## Building the ISO

@@ -29,10 +29,7 @@ fn installer() -> Result<&'static str> {
 }
 
 fn require_root() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("VDM management requires root. Run this command with sudo");
-    }
-    Ok(())
+    crate::util::require_root("VDM management requires root. Run this command with sudo")
 }
 
 /// Ask for confirmation unless `assume_yes` is set. Refuses to silently
@@ -49,7 +46,7 @@ fn confirm(question: &str, assume_yes: bool) -> Result<()> {
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "o" | "oui") {
+    if !crate::util::is_yes(&answer) {
         bail!("cancelled");
     }
     Ok(())

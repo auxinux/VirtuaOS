@@ -16,8 +16,12 @@
 # =============================================================================
 set -euo pipefail
 
-VIRTUAOS_VERSION="1.0.4"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Single source of truth: the VERSION file. Every other place that still
+# hard-codes the release is checked against it by validate_project_inputs().
+VIRTUAOS_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION" 2>/dev/null || true)"
+[[ "${VIRTUAOS_VERSION}" =~ ^[0-9]+(\.[0-9]+)+(-[A-Za-z][A-Za-z0-9.]*)?$ ]] \
+    || { echo "[ERR] ${SCRIPT_DIR}/VERSION is missing or malformed" >&2; exit 1; }
 VIRTUA_SOURCE_DIR="${VIRTUA_SOURCE_DIR:-${SCRIPT_DIR}/../Virtua}"
 PROJECT_ROOT="$(cd "${VIRTUA_SOURCE_DIR}" 2>/dev/null && pwd || true)"
 # Where the finished ISO (and its short-lived staging dir) is written. Override
@@ -32,13 +36,26 @@ DOCKER_IMAGE="virtuaos-builder:${VIRTUAOS_VERSION}"
 # VMs / small LXC where /tmp is a tmpfs), fall back to a disk-backed .build/ next
 # to the source so `sudo ./build.sh --native` just works. Override explicitly:
 #   BUILD_CONTEXT=/var/tmp/virtuaos-build sudo ./build.sh --native
+BUILD_CONTEXT_OWNED=false
 if [[ -n "${BUILD_CONTEXT:-}" ]]; then
     :  # honor user override verbatim
 elif [[ "$(stat -f -c %T /tmp 2>/dev/null || echo unknown)" =~ ^(tmpfs|ramfs)$ ]]; then
     BUILD_CONTEXT="${SCRIPT_DIR}/.build/virtuaos-build-$$"
+    BUILD_CONTEXT_OWNED=true
 else
-    BUILD_CONTEXT="/tmp/virtuaos-build-$$"
+    BUILD_CONTEXT=""   # created by init_build_context() only when a build starts
 fi
+# mktemp, not /tmp/virtuaos-build-<pid>: a predictable name could be pre-created
+# by another local user before this (root) build populates and runs it.
+init_build_context() {
+    if [[ -z "${BUILD_CONTEXT}" ]]; then
+        BUILD_CONTEXT="$(mktemp -d /tmp/virtuaos-build-XXXXXXXX)"
+        BUILD_CONTEXT_OWNED=true
+    fi
+}
+# Marker proving a directory is OUR work dir: prepare_build_context() wipes
+# BUILD_CONTEXT, and BUILD_CONTEXT=/some/real/dir must never be rm -rf'ed.
+BUILD_CONTEXT_MARKER=".virtuaos-build-context"
 NATIVE=false
 VALIDATE_ONLY=false
 
@@ -101,6 +118,28 @@ Copy/clone both Virtua/ and VirtuaOS/ to the build box, then re-run from inside 
     fi
     grep -Eq '^[[:space:]]*--linux-flavours[[:space:]]+"virtua"' "${config}" \
         || err "config.sh must set --linux-flavours \"virtua\" to install the AuxiNux kernel"
+
+    # Release string still duplicated in static files: fail on any drift from
+    # VERSION (a stale branding.rs fallback / GRUB label shipped once already).
+    local _v="${VIRTUAOS_VERSION}" _f _pat _drift=()
+    while IFS='|' read -r _f _pat; do
+        [[ -n "${_f}" ]] || continue
+        grep -qF -- "${_pat}" "${SCRIPT_DIR}/${_f}" 2>/dev/null || _drift+=("${_f} (expected: ${_pat})")
+    done <<EOF
+livecd/config.sh|--iso-volume "VirtuaOS-${_v}"
+livecd/config.sh|--image-name "VirtuaOS-${_v}-amd64"
+livecd/hooks/normal/0100-branding.hook.chroot|VIRTUAOS_VERSION="${_v}"
+livecd/bootloaders/grub-efi/grub.cfg|--label "VirtuaOS-${_v}"
+livecd/bootloaders/grub-efi/grub.cfg|Install VirtuaOS ${_v} 
+livecd/bootloaders/grub-pc/grub.cfg|--label "VirtuaOS-${_v}"
+livecd/bootloaders/grub-pc/grub.cfg|Install VirtuaOS ${_v} 
+livecd/includes.chroot/usr/local/sbin/virtuaos-install|VERSION="${_v}"
+virtuaos-cli/src/branding.rs|VIRTUAOS_RELEASE: &str = "${_v}"
+EOF
+    if [[ ${#_drift[@]} -gt 0 ]]; then
+        err "Version drift — VERSION says ${_v} but these files disagree:
+$(printf '  %s\n' "${_drift[@]}")"
+    fi
 
     bash -n "${installer}" || err "Installer syntax validation failed"
     bash -n "${config}" || err "Live-build config syntax validation failed"
@@ -347,11 +386,30 @@ Build it first so 'virtuaos update' can manage it:  (cd packaging/deb && ./build
 # Linux/amd64 (installs cargo if missing), else Docker (rust:slim, linux/amd64).
 # NON-FATAL: if it can't be built, the ISO still ships and the live env falls
 # back to the proven bash wizard (see hook 0150 .bash_profile).
+# Is $1 a Linux x86-64 ELF? Uses file(1) when present, else reads the ELF header
+# (magic, 64-bit class, e_machine=0x3e) — a host without file(1) used to drop
+# every freshly built installer and silently ship the bash wizard.
+_is_elf_x86_64() {
+    if command -v file >/dev/null 2>&1; then
+        file "$1" 2>/dev/null | grep -q 'ELF.*x86-64'
+    else
+        [[ "$(od -An -v -tx1 -N20 "$1" 2>/dev/null | tr -d ' \n')" =~ ^7f454c4602.{26}3e00$ ]]
+    fi
+}
+
+# Is the cargo on PATH at least version $1?
+_cargo_at_least() {
+    local have
+    have="$(cargo --version 2>/dev/null | awk '{print $2}')"
+    [[ -n "${have}" ]] && [[ "$(printf '%s\n%s\n' "$1" "${have}" | sort -V | head -1)" == "$1" ]]
+}
+
 provision_installer_binary() {
     step "Building Rust installer front-end (virtuaos-installer)"
     local crate="${SCRIPT_DIR}/virtuaos-installer"
     local dest="${BUILD_CONTEXT}/livecd/includes.chroot/usr/local/sbin/virtuaos-installer"
     local built="${crate}/target/release/virtuaos-installer"
+    local rebuilt=0
 
     if [[ ! -f "${crate}/Cargo.toml" ]]; then
         warn "virtuaos-installer crate not found at ${crate}; live env will use the bash wizard."
@@ -364,32 +422,55 @@ provision_installer_binary() {
     # exactly the "installer is still the full script" regression we hit before.
 
     if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
-        if ! command -v cargo >/dev/null 2>&1; then
-            info "Installing cargo for the installer build…"
-            apt-get install -y cargo >/dev/null 2>&1 || true
+        # The crate's rust-version (ratatui 0.30 → 1.88) is newer than Debian
+        # 13's cargo (1.85): take cargo from <codename>-backports when needed.
+        local min_rust bpo
+        min_rust="$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "${crate}/Cargo.toml")"
+        if ! _cargo_at_least "${min_rust:-0}"; then
+            bpo="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")-backports"
+            if apt-cache policy cargo 2>/dev/null | grep -q " ${bpo}/"; then
+                info "Installing cargo from ${bpo} (installer needs Rust ≥ ${min_rust})…"
+                apt-get install -y -t "${bpo}" cargo >/dev/null 2>&1 || true
+            elif ! command -v cargo >/dev/null 2>&1; then
+                info "Installing cargo for the installer build…"
+                apt-get install -y cargo >/dev/null 2>&1 || true
+            fi
+            _cargo_at_least "${min_rust:-0}" || warn "cargo $(cargo --version 2>/dev/null | awk '{print $2}') < ${min_rust}: enable ${bpo} once (deb http://deb.debian.org/debian ${bpo} main), or use Docker"
         fi
-        if command -v cargo >/dev/null 2>&1; then
-            ( cd "${crate}" && cargo build --release ) || warn "native cargo build of installer failed"
+        if _cargo_at_least "${min_rust:-0}"; then
+            if ( cd "${crate}" && cargo build --release --locked ); then
+                rebuilt=1
+            else
+                warn "native cargo build of installer failed"
+            fi
         fi
     fi
 
-    if [[ ! -f "${built}" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if [[ "${rebuilt}" -eq 0 ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         info "Building installer in Docker (rust:slim, linux/amd64)…"
         docker run --rm --platform linux/amd64 \
             -v "${SCRIPT_DIR}:/src/virtuaos" -w /src/virtuaos/virtuaos-installer \
-            rust:slim bash -c "cargo build --release" \
-            || warn "Docker installer build failed"
+            rust:slim bash -c "cargo build --release --locked" \
+            && rebuilt=1 || warn "Docker installer build failed"
+    fi
+    # A kept binary from an earlier build must not pass for the current sources.
+    if [[ "${rebuilt}" -eq 0 && -f "${built}" ]]; then
+        if [[ -n "$(find "${crate}/src" "${crate}/Cargo.toml" "${crate}/Cargo.lock" -newer "${built}" -print -quit 2>/dev/null)" ]]; then
+            warn "installer rebuild FAILED and the sources are newer than ${built} — staging a STALE installer binary"
+        else
+            warn "installer rebuild failed — staging the previous build (sources unchanged since)"
+        fi
     fi
 
     # Only stage a Linux x86-64 ELF. A host-native binary (e.g. a Mach-O left in
     # target/release from a local `cargo build` on macOS) must never be shipped —
     # it would not run in the live image and the launcher would fall back to bash.
-    if [[ -f "${built}" ]] && file "${built}" 2>/dev/null | grep -q 'ELF.*x86-64'; then
+    if [[ -f "${built}" ]] && _is_elf_x86_64 "${built}"; then
         cp "${built}" "${dest}"
         chmod 0755 "${dest}"
-        ok "Installer front-end staged → /usr/local/sbin/virtuaos-installer ($(file -b "${built}" 2>/dev/null | cut -d, -f1))"
+        ok "Installer front-end staged → /usr/local/sbin/virtuaos-installer"
     elif [[ -f "${built}" ]]; then
-        warn "Built installer is not a Linux x86-64 ELF ($(file -b "${built}" 2>/dev/null)) — NOT staging; live env will use the bash wizard."
+        warn "Built installer is not a Linux x86-64 ELF — NOT staging; live env will use the bash wizard."
     else
         warn "virtuaos-installer not built — live env will fall back to the bash wizard."
     fi
@@ -409,6 +490,14 @@ provision_installer_binary() {
 VIRTUA_FROM_REPO="${VIRTUA_FROM_REPO:-true}"
 VIRTUA_REPO_BASE="${VIRTUA_REPO_BASE:-https://dep.auxinux.ca/VIRTUA}"
 VIRTUA_REPO_SUITE="${VIRTUA_REPO_SUITE:-virtua}"
+# Verify the repo signature + checksums of what gets baked (default). Only turn
+# this off for a private, unsigned staging repo.
+VIRTUA_REPO_VERIFY="${VIRTUA_REPO_VERIFY:-true}"
+# sha256 of a file, on Linux (sha256sum) and macOS (shasum).
+_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+    else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
 provision_virtua_from_repo() {
     [[ "${VIRTUA_FROM_REPO}" == "true" ]] || return 1
     command -v curl >/dev/null 2>&1 || { warn "curl missing — cannot fetch Virtua from repo"; return 1; }
@@ -424,18 +513,62 @@ provision_virtua_from_repo() {
         rm -rf "${tmp}"; return 1
     fi
 
-    # Read a field for a given package from the stanza-structured Packages index.
-    _deb_field() {  # $1=package $2=field
-        awk -v pkg="$1" -v fld="$2" '
-            /^Package:/ { p=$2 }
-            $0 ~ "^"fld":" { if (p==pkg) { sub("^"fld":[ \t]*",""); print; exit } }
-        ' "${tmp}/Packages"
+    # Authenticate what we are about to bake into the ISO and run as root in the
+    # chroot — same chain as apt: InRelease signed by the repository key →
+    # sha256 of Packages → sha256 of each .deb. (TLS alone used to be the only
+    # protection: a tampered mirror/CDN copy would have been built in.)
+    local keyring="${BUILD_CONTEXT}/livecd/archives/auxinux-kernel.key.chroot"
+    if [[ "${VIRTUA_REPO_VERIFY}" == "true" ]]; then
+        command -v gpg  >/dev/null 2>&1 && command -v gpgv >/dev/null 2>&1 \
+            || err "gpg/gpgv are required to verify ${VIRTUA_REPO_BASE} (install gnupg; VIRTUA_REPO_VERIFY=false skips the check at your own risk)"
+        curl -fsSL "${VIRTUA_REPO_BASE}/dists/${VIRTUA_REPO_SUITE}/InRelease" -o "${tmp}/InRelease" \
+            || { rm -rf "${tmp}"; err "Could not fetch ${VIRTUA_REPO_BASE}/dists/${VIRTUA_REPO_SUITE}/InRelease"; }
+        gpg --batch --yes --no-default-keyring --dearmor -o "${tmp}/keyring.gpg" "${keyring}" 2>/dev/null \
+            || { rm -rf "${tmp}"; err "Could not read the repository key ${keyring}"; }
+        # --output: only the SIGNED payload is used below, never the raw download.
+        gpgv --quiet --keyring "${tmp}/keyring.gpg" --output "${tmp}/Release" "${tmp}/InRelease" 2>"${tmp}/gpgv.err" \
+            || { cat "${tmp}/gpgv.err" >&2; rm -rf "${tmp}"; err "InRelease of suite ${VIRTUA_REPO_SUITE} is NOT signed by the repository key — refusing to use it"; }
+        local want_idx
+        want_idx="$(awk '$3=="main/binary-amd64/Packages" && length($1)==64 {print $1; exit}' "${tmp}/Release")"
+        [[ -n "${want_idx}" && "$(_sha256 "${tmp}/Packages")" == "${want_idx}" ]] \
+            || { rm -rf "${tmp}"; err "Packages index does not match the signed InRelease (sha256) — refusing to use it"; }
+        ok "Repository index authenticated (InRelease signature + Packages sha256)"
+    else
+        warn "VIRTUA_REPO_VERIFY=false — repository signature and checksums NOT verified"
+    fi
+
+    # "version<TAB>filename<TAB>sha256" of the HIGHEST version of a package
+    # (the index may list several versions; the first stanza is not the newest).
+    _deb_latest() {  # $1=package
+        awk -v pkg="$1" '
+            function flush() { if (p==pkg && f!="") print v "\t" f "\t" s; p=""; v=""; f=""; s="" }
+            /^Package:/  { p=$2 }
+            /^Version:/  { v=$2 }
+            /^Filename:/ { f=$2 }
+            /^SHA256:/   { s=$2 }
+            /^$/         { flush() }
+            END          { flush() }
+        ' "${tmp}/Packages" | sort -t"$(printf '\t')" -k1,1V | tail -n1
+    }
+    # Download one .deb into FETCHED_DEB and check it against the index.
+    # $1=filename $2=sha256. Returns 1 if the download failed; a checksum
+    # mismatch is FATAL (never "fall back to the local source" on tampering).
+    # Not called in $(…): err must exit the build, not a subshell.
+    FETCHED_DEB=""
+    _fetch_deb() {
+        local out
+        out="${tmp}/$(basename "$1")"
+        curl -fsSL "${VIRTUA_REPO_BASE}/$1" -o "${out}" || return 1
+        if [[ "${VIRTUA_REPO_VERIFY}" == "true" ]]; then
+            [[ -n "$2" && "$(_sha256 "${out}")" == "$2" ]] \
+                || { rm -rf "${tmp}"; err "sha256 mismatch for $1 — refusing to bake it into the ISO"; }
+        fi
+        FETCHED_DEB="${out}"
     }
 
-    local vfile vver cfile
-    vfile="$(_deb_field auxinux-virtua Filename)"
-    vver="$(_deb_field auxinux-virtua Version)"
-    cfile="$(_deb_field virtuaos-cli  Filename)"
+    local vfile vver vsha cfile csha _ver
+    IFS="$(printf '\t')" read -r vver vfile vsha <<<"$(_deb_latest auxinux-virtua)"
+    IFS="$(printf '\t')" read -r _ver cfile csha <<<"$(_deb_latest virtuaos-cli)"
     if [[ -z "${vfile}" ]]; then
         warn "auxinux-virtua not found in the repo index — using the local source instead"
         rm -rf "${tmp}"; return 1
@@ -444,19 +577,19 @@ provision_virtua_from_repo() {
     local dest_pkgs="${BUILD_CONTEXT}/livecd/packages.chroot"
     mkdir -p "${dest_pkgs}"
 
-    local vdeb="${tmp}/$(basename "${vfile}")"
-    if ! curl -fsSL "${VIRTUA_REPO_BASE}/${vfile}" -o "${vdeb}"; then
+    local vdeb
+    if ! _fetch_deb "${vfile}" "${vsha}"; then
         warn "Failed to download ${vfile} — using the local source instead"
         rm -rf "${tmp}"; return 1
     fi
+    vdeb="${FETCHED_DEB}"
     cp "${vdeb}" "${dest_pkgs}/"
     info "  staged $(basename "${vdeb}") → packages.chroot/ (dpkg registration)"
 
     if [[ -n "${cfile}" ]]; then
-        local cdeb="${tmp}/$(basename "${cfile}")"
-        if curl -fsSL "${VIRTUA_REPO_BASE}/${cfile}" -o "${cdeb}"; then
-            cp "${cdeb}" "${dest_pkgs}/"
-            info "  staged $(basename "${cdeb}") → packages.chroot/"
+        if _fetch_deb "${cfile}" "${csha}"; then
+            cp "${FETCHED_DEB}" "${dest_pkgs}/"
+            info "  staged $(basename "${FETCHED_DEB}") → packages.chroot/"
         fi
     fi
 
@@ -482,9 +615,19 @@ provision_virtua_from_repo() {
 
 prepare_build_context() {
     step "Preparing build context"
+    init_build_context
     validate_project_inputs
+    # Only wipe a directory that is ours: created by this run (mktemp / default
+    # .build path), empty, or carrying the marker of a previous run.
+    if [[ -d "${BUILD_CONTEXT}" && "${BUILD_CONTEXT_OWNED}" != "true" \
+          && ! -e "${BUILD_CONTEXT}/${BUILD_CONTEXT_MARKER}" \
+          && -n "$(ls -A "${BUILD_CONTEXT}" 2>/dev/null)" ]]; then
+        err "BUILD_CONTEXT=${BUILD_CONTEXT} exists, is not empty and is not a VirtuaOS build dir.
+Refusing to delete it — point BUILD_CONTEXT at a dedicated (new or empty) directory."
+    fi
     rm -rf "${BUILD_CONTEXT}"
     mkdir -p "${BUILD_CONTEXT}/livecd"
+    : > "${BUILD_CONTEXT}/${BUILD_CONTEXT_MARKER}"
     mkdir -p "${BUILD_CONTEXT}/virtua-src"
 
     info "Copying VirtuaOS livecd config…"
@@ -719,6 +862,7 @@ build_native() {
     # multi-GB chroot + squashfs under BUILD_CONTEXT; if that lands on a tmpfs
     # /tmp (common on small LXC containers), it fills RAM and the build is
     # OOM-killed ("Killed" on a libc-bin/ldconfig trigger) long before the ISO.
+    init_build_context
     mkdir -p "${BUILD_CONTEXT}"
     local _wd_fstype
     _wd_fstype="$(stat -f -c %T "${BUILD_CONTEXT}" 2>/dev/null || echo unknown)"
@@ -788,10 +932,12 @@ BUILD_CONTEXT at a roomier disk:
     source ./config/config.sh
 
     # Run lb build
-    lb build 2>&1 | tee /tmp/virtuaos-build.log
+    # Log next to the ISO (not a fixed name in world-writable /tmp, written as root).
+    local build_log="${OUTPUT_DIR}/virtuaos-build.log"
+    lb build 2>&1 | tee "${build_log}"
 
     ISO="$(ls "${WORKDIR}"/VirtuaOS-*.hybrid.iso "${WORKDIR}"/live-image*.iso 2>/dev/null | head -1 || true)"
-    [[ -n "$ISO" ]] || err "Build failed — check /tmp/virtuaos-build.log"
+    [[ -n "$ISO" ]] || err "Build failed — check ${build_log}"
     cp "$ISO" "${OUTPUT_ISO}"
     validate_iso_contents "${OUTPUT_ISO}"
 

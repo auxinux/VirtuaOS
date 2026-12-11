@@ -11,8 +11,39 @@ echo "[VirtuaOS] Installing Node.js ${NODE_MAJOR} from NodeSource…"
 # Ensure curl and ca-certificates are available
 apt-get install -y --no-install-recommends curl ca-certificates gnupg
 
-# Add NodeSource repo
-curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash -
+# Add the NodeSource repo ourselves instead of piping their setup script into a
+# root shell: the signing key is checked against a pinned fingerprint, and APT
+# then verifies every package against that key.
+NODESOURCE_KEY_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
+NODESOURCE_KEYRING="/usr/share/keyrings/nodesource.gpg"
+KEY_TMP="$(mktemp -d)"
+trap 'rm -rf "${KEY_TMP}"' EXIT
+curl -fsSL --proto '=https' --retry 3 -o "${KEY_TMP}/key.asc" \
+    "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
+GOT_FPR="$(gpg --homedir "${KEY_TMP}" --show-keys --with-colons "${KEY_TMP}/key.asc" 2>/dev/null \
+           | awk -F: '$1=="pub"{p=1} p && $1=="fpr"{print $10; exit}')"
+if [[ "${GOT_FPR}" != "${NODESOURCE_KEY_FPR}" ]]; then
+    echo "[VirtuaOS][FATAL] NodeSource key fingerprint mismatch: got '${GOT_FPR}', expected ${NODESOURCE_KEY_FPR}"
+    exit 1
+fi
+gpg --homedir "${KEY_TMP}" --dearmor < "${KEY_TMP}/key.asc" > "${NODESOURCE_KEYRING}"
+chmod 0644 "${NODESOURCE_KEYRING}"
+
+rm -f /etc/apt/sources.list.d/nodesource.list
+cat > /etc/apt/sources.list.d/nodesource.sources <<EOF
+Types: deb
+URIs: https://deb.nodesource.com/node_${NODE_MAJOR}.x
+Suites: nodistro
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: ${NODESOURCE_KEYRING}
+EOF
+cat > /etc/apt/preferences.d/nodejs <<'EOF'
+Package: nodejs
+Pin: origin deb.nodesource.com
+Pin-Priority: 600
+EOF
+apt-get update
 
 # Install Node.js
 apt-get install -y nodejs

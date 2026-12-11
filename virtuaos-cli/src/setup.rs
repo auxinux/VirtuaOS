@@ -95,7 +95,7 @@ fn pad(s: &str, width: usize) -> String {
         s.chars().take(width).collect()
     } else {
         let mut out = String::from(s);
-        out.extend(std::iter::repeat(' ').take(width - count));
+        out.extend(std::iter::repeat_n(' ', width - count));
         out
     }
 }

@@ -32,16 +32,24 @@ pub struct Progress {
 /// Write the conf the backend reads. 0600 — it carries plaintext passwords on a
 /// tmpfs (/run); the backend removes it as soon as it has loaded the answers.
 pub fn write_conf(ans: &Answers) -> Result<()> {
+    // Start from a fresh file: `mode(0o600)` only applies at creation, so a
+    // leftover with wider permissions must not be reused.
+    remove_conf();
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(CONF_PATH)
         .with_context(|| format!("opening {CONF_PATH}"))?;
     f.write_all(ans.to_conf().as_bytes())
         .with_context(|| format!("writing {CONF_PATH}"))?;
     Ok(())
+}
+
+/// Delete the answers file (plaintext passwords). The backend does it as soon
+/// as it has loaded the answers; this covers the paths where it never did.
+pub fn remove_conf() {
+    let _ = fs::remove_file(CONF_PATH);
 }
 
 /// Spawn the backend. Its stdout/stderr go to the log file so raw tool output
@@ -110,6 +118,8 @@ pub fn stop_backend(child: &mut Child) {
         libc::kill(-pgid, libc::SIGKILL);
     }
     let _ = child.wait();
+    // Killed before/while loading the answers: the conf may still be there.
+    remove_conf();
     let _ = Command::new("umount")
         .args(["-lR", "/mnt/target"])
         .stdout(Stdio::null())

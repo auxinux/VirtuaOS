@@ -1,6 +1,29 @@
 # VirtuaOS releases (DEV / pre-release channel)
 
-latest: 1.0.4
+latest: 1.0.5-BETA
+
+## 1.0.5-BETA
+
+Security release (audit).
+
+- Firewall: guest bridges (VMs, LXC, containers) only reach the host's DHCP/DNS
+  and the public ports, no longer every host port. Open more with `GUEST_TCP` /
+  `GUEST_UDP` in `/etc/virtuaos/firewall.conf` (old file kept as
+  `firewall.conf.bak-1.0.5`); `TRUSTED_IFACES` now means "all ports".
+- Virtua API: refuses to start with the placeholder session secret; a host that
+  still has it gets a unique one. `/opt/auxinux-virtua` is owned by root.
+- virtuaos-cli 0.1.13: every file of a signed manifest must carry its sha256 and
+  the manifest its version; `release.md.asc` is verified when published; atomic
+  file installs, private work directory, upgrade lock; WiFi key no longer on the
+  `nmcli` command line nor echoed; `vos docker exec` keeps argument quoting.
+- New ISO: separate password for the `virtua` user (or the root one, by choice),
+  explicit SSH policy (password logins for users, root by key), APT-verified
+  Virtua and NodeSource packages at build time, no shared SSH host keys.
+
+Upgrade (DEV channel):
+
+    vos channel os dev
+    vos os upgrade
 
 ## 1.0.4
 

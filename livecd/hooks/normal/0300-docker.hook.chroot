@@ -28,29 +28,11 @@ if ! apt-get install -y docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin 2>/dev/null; then
     echo "[VirtuaOS] Docker CE unavailable on mirror, falling back to docker.io…"
     apt-get install -y docker.io docker-compose 2>/dev/null || \
-        echo "[VirtuaOS][WARN] Docker installation failed — will retry on first boot."
+        { echo "[VirtuaOS][FATAL] Docker installation failed (docker-ce and docker.io)." >&2; exit 1; }
 fi
 
-# Configure Docker daemon
-install -d -m 0755 /etc/docker
-cat > /etc/docker/daemon.json <<'EOF'
-{
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "10m",
-    "max-file": "5"
-  },
-  "exec-opts": ["native.cgroupdriver=systemd"],
-  "storage-driver": "overlay2",
-  "iptables": true,
-  "ip-forward": true,
-  "ip-masq": true,
-  "live-restore": true,
-  "features": {
-    "buildkit": true
-  }
-}
-EOF
+# /etc/docker/daemon.json is written by hook 0400 (single source: the copy that
+# used to live here was overwritten there anyway).
 
 # Enable Docker service
 systemctl enable docker.service containerd.service 2>/dev/null || true

@@ -15,12 +15,12 @@
 //!
 //! Missing file / key / invalid value ⇒ PROD. Unknown keys are preserved.
 
+use crate::util::{self, confirm};
 use anyhow::{bail, Context, Result};
 use owo_colors::OwoColorize;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::io::AsRawFd;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -218,10 +218,7 @@ fn parse_image_dep(depends: &str) -> Option<String> {
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
 fn require_root() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("run as root: sudo virtuaos channel …");
-    }
-    Ok(())
+    util::require_root("run as root: sudo virtuaos channel …")
 }
 
 fn require_virtuaos() -> Result<()> {
@@ -252,31 +249,9 @@ pub fn show() -> Result<()> {
     Ok(())
 }
 
-fn confirm(prompt: &str) -> Result<bool> {
-    print!("{prompt} [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_lowercase().as_str(),
-        "y" | "yes" | "o" | "oui"
-    ))
-}
-
 /// Exclusive lock so two channel changes (CLI + panel) never interleave.
-#[allow(dead_code)]
-struct Lock(fs::File);
-fn lock() -> Result<Lock> {
-    let f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(LOCK_FILE)
-        .with_context(|| format!("cannot open {LOCK_FILE}"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("another channel change is already running");
-    }
-    Ok(Lock(f))
+fn lock() -> Result<util::Lock> {
+    util::lock(LOCK_FILE, "another channel change is already running")
 }
 
 /// `virtuaos channel os prod|dev` — only rewrites the channel file; `vos os

@@ -73,6 +73,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${ISO_REMOTE}" ]] || { echo "--iso est obligatoire" >&2; exit 64; }
+# Le chemin est interpole entre apostrophes dans des commandes ssh distantes :
+# on refuse tout caractere qui permettrait d'en sortir.
+if [[ ! "${ISO_REMOTE}" =~ ^/[A-Za-z0-9._+/@:,=\ -]+$ ]]; then
+  echo "chemin --iso invalide (chemin absolu, sans apostrophe ni caractere shell): ${ISO_REMOTE}" >&2
+  exit 64
+fi
 if [[ "${RELINK}" -eq 1 && -z "${PUBLISH_NAME}" ]]; then
   echo "--relink demande --name (le nom sous lequel l'ISO est deja publiee)" >&2
   exit 64

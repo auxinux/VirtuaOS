@@ -28,10 +28,7 @@ fn capture(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn require_root() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("Service management requires root. Run this command with sudo");
-    }
-    Ok(())
+    crate::util::require_root("Service management requires root. Run this command with sudo")
 }
 
 fn active_state(unit: &str) -> String {
@@ -80,7 +77,7 @@ pub fn restart(unit: Option<&str>, yes: bool) -> Result<()> {
                 io::stdout().flush()?;
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "o" | "oui") {
+                if !crate::util::is_yes(&answer) {
                     println!("Aborted.");
                     return Ok(());
                 }
@@ -88,16 +85,24 @@ pub fn restart(unit: Option<&str>, yes: bool) -> Result<()> {
             SERVICES.to_vec()
         }
     };
+    let mut failed: Vec<&str> = Vec::new();
     for t in targets {
+        // `--`: a unit name is never parsed as a systemctl option.
         let status = Command::new("systemctl")
-            .args(["restart", t])
+            .args(["restart", "--", t])
             .status()
             .with_context(|| format!("failed to restart {t}"))?;
         if status.success() {
             println!("{} {t}: restarted", "●".green());
         } else {
             println!("{} {t}: restart failed", "✗".red());
+            failed.push(t);
         }
+    }
+    // Non-zero exit when something did not restart (it used to exit 0, so a
+    // script could not tell a failed restart from a successful one).
+    if !failed.is_empty() {
+        bail!("restart failed: {}", failed.join(", "));
     }
     Ok(())
 }

@@ -23,6 +23,15 @@ find /usr/lib/python3 -name "*.pyc" -delete 2>/dev/null || true
 # Remove man pages not needed in a server ISO
 rm -rf /usr/share/doc/* /usr/share/man/man[2-9] 2>/dev/null || true
 
+# SSH host keys generated when openssh-server was installed in the chroot: never
+# ship the same PRIVATE keys in every (public) ISO. live-config regenerates them
+# at each live boot; the installed system gets its own from virtuaos-firstboot.
+rm -f /etc/ssh/ssh_host_*
+
+# Shell history / logs of the build itself
+rm -f /root/.bash_history /home/*/.bash_history 2>/dev/null || true
+find /var/log -type f -exec truncate -s 0 {} + 2>/dev/null || true
+
 # Remove build tools if not needed at runtime
 # (keep build-essential for npm native modules at runtime)
 

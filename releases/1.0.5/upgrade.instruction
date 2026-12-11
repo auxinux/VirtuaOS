@@ -1,0 +1,62 @@
+{
+  "version": "1.0.5-BETA",
+  "messages": [
+    "Mise à jour VirtuaOS 1.0.5-BETA (canal DEV).",
+    "Pare-feu : les ponts invités (VM, LXC, conteneurs) n'atteignent plus que le DHCP/DNS de l'hôte",
+    "et les ports publics. Pour ouvrir d'autres ports aux invités : GUEST_TCP / GUEST_UDP dans",
+    "/etc/virtuaos/firewall.conf, puis 'virtuaos-firewall apply' (sauvegarde : firewall.conf.bak-1.0.5).",
+    "Virtua : l'API refuse de démarrer avec le secret de session provisoire ; /opt/auxinux-virtua appartient à root.",
+    "virtuaos-cli 0.1.13 : sha256 et version obligatoires dans les manifestes signés, release.md signé vérifié."
+  ],
+  "aptUpdate": true,
+  "aptInstall": [
+    "virtuaos-cli"
+  ],
+  "files": [
+    {
+      "path": "/usr/local/sbin/virtuaos-firewall",
+      "mode": "0755",
+      "sha256": "52ef48a9ac90dcccf38c9558553bfe4b961d7d4c7d4bcd30fba26305f9f168db"
+    },
+    {
+      "path": "/etc/virtuaos/firewall.conf.dist",
+      "mode": "0644",
+      "sha256": "1c3eb607fb19da14c53682d7c8b3a6b1bdebe726dd6c2c8291e0ef38e43aef9f"
+    },
+    {
+      "path": "/etc/systemd/system/auxinuxvirtual-api.service.d/10-virtuaos-secret.conf",
+      "mode": "0644",
+      "sha256": "583338e5e36028a97d1ffb3aa196ce56bff2c6d7f19b3f3e8fd324c5a344ab9d"
+    },
+    {
+      "path": "/etc/profile.d/virtuaos.sh",
+      "mode": "0644",
+      "sha256": "4445d6ab674d7279161791383e3c4059d5a7b220ed21d90ec2afc63b896c29d6"
+    },
+    {
+      "path": "/usr/local/bin/virtuaos-status",
+      "mode": "0755",
+      "sha256": "c0fb6a332a66b062666499492c19dd3d1bf7629044dfa368979e17fa675e6fb6"
+    },
+    {
+      "path": "/usr/local/lib/virtuaos/migrate-1.0.5.sh",
+      "mode": "0755",
+      "sha256": "0306024baf75ab0538648d991dd39b9de635783800353b5867de10ebcee8e147"
+    }
+  ],
+  "commands": [
+    {
+      "description": "Correctifs 1.0.5 (pare-feu invités, secret API, propriétaire /opt/auxinux-virtua)",
+      "run": "/usr/local/lib/virtuaos/migrate-1.0.5.sh"
+    },
+    {
+      "description": "Écrire le marqueur de version VirtuaOS",
+      "run": "printf '%s\\n' '1.0.5-BETA' > /etc/virtuaos-version"
+    },
+    {
+      "description": "Réappliquer le branding (os-release protégé contre base-files)",
+      "run": "virtuaos apply-branding"
+    }
+  ],
+  "rebootRequired": false
+}

@@ -49,13 +49,9 @@ for mp in /run/live/medium /cdrom /run/live/findiso /lib/live/mount/medium; do
 done
 
 # Iterate all block devices that look like real disks
-while IFS= read -r line; do
-    NAME="$(echo "$line" | awk '{print $1}')"
-    SIZE_BYTES="$(echo "$line" | awk '{print $2}')"
-    TYPE="$(echo "$line" | awk '{print $3}')"
-    RM="$(echo "$line" | awk '{print $4}')"
-    TRAN="$(echo "$line" | awk '{print $5}')"
-
+# TRAN is the only column that can be empty (virtio, md…) and it is the last one.
+while read -r NAME SIZE_BYTES TYPE RM TRAN; do
+    [[ -n "${NAME}" ]] || continue
     DEV="/dev/${NAME}"
 
     # Filter: only real disks
@@ -71,7 +67,7 @@ while IFS= read -r line; do
     [[ "${LIVE_DEVS}" != *" ${DEV} "* ]] || continue
 
     # Filter: skip too small
-    [[ "${SIZE_BYTES}" -ge "${MIN_SIZE_BYTES}" ]] || continue
+    [[ "${SIZE_BYTES}" =~ ^[0-9]+$ && "${SIZE_BYTES}" -ge "${MIN_SIZE_BYTES}" ]] || continue
 
     # Format size human-readable
     SIZE_HR="$(numfmt --to=iec --suffix=B --padding=7 "${SIZE_BYTES}" 2>/dev/null | tr -d ' ' || echo "${SIZE_BYTES}B")"

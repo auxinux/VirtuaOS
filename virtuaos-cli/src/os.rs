@@ -13,16 +13,20 @@
 //! signed manifests are refused unless `--allow-unsigned` is given.
 
 use crate::channel::{self, Channel};
+use crate::util::{self, confirm};
 use crate::version::{self, compare as compare_versions, extract_version};
 use anyhow::{bail, Context, Result};
 use owo_colors::OwoColorize;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// One `vos os upgrade` at a time (two runs would interleave apt and files).
+const UPGRADE_LOCK: &str = "/run/virtuaos-upgrade.lock";
 
 /// Repository signing key (same key as the APT repo) used to verify manifests.
 const KEYRING: &str = "/usr/share/keyrings/virtua-archive-keyring.asc";
@@ -117,11 +121,7 @@ struct CommandInstruction {
 /// Abort with a helpful message unless running as root (upgrades need to
 /// write under `/etc`, `/usr`, run apt, etc.).
 fn require_root() -> Result<()> {
-    // geteuid() is always safe to call.
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("run as root: sudo virtuaos os upgrade");
-    }
-    Ok(())
+    util::require_root("run as root: sudo virtuaos os upgrade")
 }
 
 /// Read and parse `/etc/os-release` into a simple key/value map.
@@ -275,7 +275,9 @@ pub fn upgrade(
         return Ok(());
     }
 
-    let workdir = prepare_workdir(&target)?;
+    let _lock = util::lock(UPGRADE_LOCK, "another VirtuaOS upgrade is already running")?;
+    let workdir_guard = prepare_workdir(&target)?;
+    let workdir = workdir_guard.path();
     let base = release_url(ch, &target);
     let instruction_url = format!("{base}/upgrade.instruction");
     let instruction_path = workdir.join("upgrade.instruction");
@@ -308,13 +310,24 @@ pub fn upgrade(
 
     // Guard against a manifest served for the wrong version (e.g. a stale
     // CDN cache or a copy/paste mistake when publishing the release).
-    if let Some(version) = &instruction.version {
-        if version != &target && version::numeric(version) != version::numeric(&target) {
-            bail!("upgrade.instruction version mismatch: expected {target}, got {version}");
+    // A signed manifest must also SAY which release it is: without `version`,
+    // any other validly signed manifest could be served at this URL.
+    match &instruction.version {
+        Some(version) => {
+            if version != &target && version::numeric(version) != version::numeric(&target) {
+                bail!("upgrade.instruction version mismatch: expected {target}, got {version}");
+            }
         }
+        None if !allow_unsigned => bail!(
+            "upgrade.instruction has no `version` field — refusing a manifest that is not bound to {target}"
+        ),
+        None => {}
     }
 
-    apply_instruction(&base, &workdir, instruction)?;
+    // A signed manifest must pin every file/script it downloads: the signature
+    // covers the manifest only, so an entry without `sha256` would be fetched
+    // and installed/executed as root on the sole word of the web server.
+    apply_instruction(&base, workdir, instruction, !allow_unsigned)?;
     // Re-render os-release / issue from the (possibly new) version marker.
     if let Err(e) = crate::branding::apply() {
         eprintln!("  {} branding refresh skipped: {e}", "warn".yellow());
@@ -325,9 +338,28 @@ pub fn upgrade(
 }
 
 /// Fetch and parse the channel's `release.md` to find the latest version.
+///
+/// When the channel publishes `release.md.asc`, the pointer must carry a valid
+/// repository signature (a tampered pointer is refused). Channels that do not
+/// sign it yet are accepted with a warning — every manifest it points to is
+/// signed and version-bound anyway, and downgrades are refused.
 fn fetch_release_info(ch: Channel) -> Result<ReleaseInfo> {
     let url = release_md_url(ch);
-    let text = fetch_text(&url)?;
+    let dir = prepare_workdir("release-md")?;
+    let md = dir.path().join("release.md");
+    download_small(&url, &md)?;
+    let sig = dir.path().join("release.md.asc");
+    if download_small(&format!("{url}.asc"), &sig).is_ok() {
+        verify_signature(&md, &sig).with_context(|| {
+            format!("{url} does not match its signature {url}.asc (re-sign it with releases/sign-release.sh)")
+        })?;
+    } else {
+        eprintln!(
+            "  {} {url} is not signed (no release.md.asc) — continuing; the upgrade manifest itself is verified",
+            "warn".yellow()
+        );
+    }
+    let text = fs::read_to_string(&md).with_context(|| format!("cannot read {url}"))?;
     let latest = parse_latest_version(&text)
         .with_context(|| format!("cannot find a release version in {url}"))?;
     Ok(ReleaseInfo { latest })
@@ -382,9 +414,19 @@ fn verify_signature(data: &Path, sig: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check a downloaded file against an expected SHA-256 (hex), if one is given.
-fn check_sha256(path: &Path, expected: Option<&str>) -> Result<()> {
-    let Some(expected) = expected else { return Ok(()) };
+/// Check a downloaded file against its expected SHA-256 (hex). A missing hash
+/// is an error when `required` (signed manifests), tolerated otherwise.
+fn check_sha256(path: &Path, expected: Option<&str>, required: bool) -> Result<()> {
+    let Some(expected) = expected.map(str::trim).filter(|e| !e.is_empty()) else {
+        if required {
+            bail!(
+                "no sha256 for {} in upgrade.instruction — refusing to install an unpinned download \
+                 (republish with sign-release.sh, or rerun with --allow-unsigned at your own risk)",
+                path.display()
+            );
+        }
+        return Ok(());
+    };
     let out = Command::new("sha256sum")
         .arg(path)
         .output()
@@ -394,7 +436,7 @@ fn check_sha256(path: &Path, expected: Option<&str>) -> Result<()> {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !out.status.success() || got != expected.trim().to_ascii_lowercase() {
+    if !out.status.success() || got != expected.to_ascii_lowercase() {
         bail!(
             "sha256 mismatch for {}: expected {expected}, got {got}",
             path.display()
@@ -424,26 +466,55 @@ fn parse_latest_version(text: &str) -> Option<String> {
     text.lines().find_map(extract_version)
 }
 
-/// Create a fresh, empty scratch directory for downloading a given release's
-/// manifest and assets. Namespaced by version and PID so concurrent/retried
-/// upgrades don't collide, and wiped first in case a previous run left it dirty.
-fn prepare_workdir(version: &str) -> Result<PathBuf> {
-    let dir = PathBuf::from(format!(
-        "/tmp/virtuaos-upgrade-{version}-{}",
-        std::process::id()
-    ));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("cannot clean {}", dir.display()))?;
+/// Private scratch directory, removed when dropped.
+struct Workdir(PathBuf);
+
+impl Workdir {
+    fn path(&self) -> &Path {
+        &self.0
     }
-    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    Ok(dir)
+}
+
+impl Drop for Workdir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create a fresh scratch directory for a release's manifest and assets.
+///
+/// `mkdtemp`: unique name, mode 0700, fails if the path already exists. The
+/// previous `/tmp/virtuaos-upgrade-<version>-<pid>` was predictable: a local
+/// user could pre-create it and swap the manifest or a script between the
+/// signature/sha256 check and its use by root.
+fn prepare_workdir(version: &str) -> Result<Workdir> {
+    let template = CString::new(format!("/tmp/virtuaos-upgrade-{version}-XXXXXX"))
+        .context("invalid work directory name")?;
+    let raw = template.into_raw();
+    // SAFETY: `raw` is a valid, writable, NUL-terminated buffer owned by us;
+    // mkdtemp only rewrites the trailing XXXXXX in place.
+    let created = unsafe { libc::mkdtemp(raw) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: `raw` came from CString::into_raw above and is reclaimed once.
+    let path = unsafe { CString::from_raw(raw) };
+    if created.is_null() {
+        bail!("cannot create a work directory under /tmp: {err}");
+    }
+    Ok(Workdir(PathBuf::from(
+        path.into_string().context("work directory path is not UTF-8")?,
+    )))
 }
 
 /// Execute an [`UpgradeInstruction`] step by step, in a fixed order:
 /// apt update -> full-upgrade -> install -> remove -> files/downloads ->
 /// downloaded scripts -> commands -> reboot notice. Each step is a no-op if
 /// its field is absent, so a manifest only pays for what it declares.
-fn apply_instruction(base: &str, workdir: &Path, instruction: UpgradeInstruction) -> Result<()> {
+fn apply_instruction(
+    base: &str,
+    workdir: &Path,
+    instruction: UpgradeInstruction,
+    require_hashes: bool,
+) -> Result<()> {
     if let Some(messages) = instruction.messages {
         for message in messages {
             println!("{} {}", "ℹ".blue(), message);
@@ -484,12 +555,12 @@ fn apply_instruction(base: &str, workdir: &Path, instruction: UpgradeInstruction
         .into_iter()
         .chain(instruction.downloads.unwrap_or_default())
     {
-        apply_file(base, workdir, file)?;
+        apply_file(base, workdir, file, require_hashes)?;
     }
 
     if let Some(scripts) = instruction.downloaded_scripts {
         for script in scripts {
-            apply_downloaded_script(workdir, script)?;
+            apply_downloaded_script(workdir, script, require_hashes)?;
         }
     }
 
@@ -517,7 +588,11 @@ fn apply_instruction(base: &str, workdir: &Path, instruction: UpgradeInstruction
 /// Download a helper script into the work dir (or a caller-specified path),
 /// make it executable and run it once with the given args/cwd. Used for
 /// upgrade steps too involved to express as a single shell `command`.
-fn apply_downloaded_script(workdir: &Path, script: DownloadedScriptInstruction) -> Result<()> {
+fn apply_downloaded_script(
+    workdir: &Path,
+    script: DownloadedScriptInstruction,
+    require_hashes: bool,
+) -> Result<()> {
     let local_path = match script.path.as_deref() {
         Some(path) => PathBuf::from(path),
         None => {
@@ -539,7 +614,7 @@ fn apply_downloaded_script(workdir: &Path, script: DownloadedScriptInstruction) 
     }
 
     download(&script.url, &local_path)?;
-    check_sha256(&local_path, script.sha256.as_deref())?;
+    check_sha256(&local_path, script.sha256.as_deref(), require_hashes)?;
 
     let mode = script.mode.unwrap_or_else(|| "0755".to_string());
     run_inherit("chmod", &[mode, local_path.display().to_string()])?;
@@ -577,11 +652,12 @@ fn apply_downloaded_script(workdir: &Path, script: DownloadedScriptInstruction) 
     Ok(())
 }
 
-/// Download one [`FileInstruction`] to a temp path in the work dir, then
-/// copy it into place at `dest` (creating parent directories as needed) and
-/// apply an optional `chmod` mode. Downloading to a temp path first avoids
-/// leaving a half-written file at `dest` if the transfer fails midway.
-fn apply_file(base: &str, workdir: &Path, file: FileInstruction) -> Result<()> {
+/// Download one [`FileInstruction`] to the work dir, verify it, then install
+/// it at `dest` ATOMICALLY: staged next to the destination with its final
+/// mode, then renamed over it. A failed/interrupted copy therefore never
+/// leaves a truncated file in place (the old in-place `fs::copy` did — fatal
+/// for a script that is running or a unit systemd is about to read).
+fn apply_file(base: &str, workdir: &Path, file: FileInstruction, require_hashes: bool) -> Result<()> {
     let dest = file
         .path
         .or(file.dest)
@@ -597,36 +673,60 @@ fn apply_file(base: &str, workdir: &Path, file: FileInstruction) -> Result<()> {
 
     println!("{} {} -> {}", "→".cyan(), url, dest);
     download(&url, &tmp)?;
-    check_sha256(&tmp, file.sha256.as_deref())?;
+    check_sha256(&tmp, file.sha256.as_deref(), require_hashes)?;
 
-    if let Some(parent) = Path::new(&dest).parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+    install_atomic(&tmp, &dest, file.mode.as_deref())
+}
+
+/// Install `src` at `dest` atomically (stage beside it with the final mode,
+/// then rename). See [`apply_file`].
+fn install_atomic(src: &Path, dest: &str, mode: Option<&str>) -> Result<()> {
+    // A symlinked destination (/etc/os-release → /usr/lib/os-release) keeps its
+    // link: write the file it points to, as the in-place copy used to.
+    let dest_path = Path::new(dest);
+    let target: PathBuf = if dest_path.is_symlink() {
+        fs::canonicalize(dest_path).unwrap_or_else(|_| dest_path.to_path_buf())
+    } else {
+        dest_path.to_path_buf()
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+
+    let staged = parent.join(format!(".{name}.virtuaos-new"));
+    let install = || -> Result<()> {
+        fs::copy(src, &staged).with_context(|| format!("cannot stage {dest}"))?;
+        if let Some(mode) = mode {
+            run_inherit("chmod", &[mode.to_string(), staged.display().to_string()])?;
+        }
+        fs::rename(&staged, &target).with_context(|| format!("cannot install {dest}"))
+    };
+    let result = install();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
     }
-    fs::copy(&tmp, &dest).with_context(|| format!("cannot install {dest}"))?;
+    result
+}
 
-    if let Some(mode) = file.mode {
-        run_inherit("chmod", &[mode, dest.clone()])?;
+/// Download a small text file (release pointer, its signature): short deadline.
+fn download_small(url: &str, dest: &Path) -> Result<()> {
+    let status = util::curl()
+        .args(["--max-time", "60", "--max-filesize", "1048576", url, "-o"])
+        .arg(dest)
+        .status()
+        .with_context(|| format!("failed to launch curl for {url}"))?;
+    if !status.success() {
+        bail!("failed to fetch {url}");
     }
     Ok(())
 }
 
-/// GET `url` via `curl` and return the response body as a string.
-fn fetch_text(url: &str) -> Result<String> {
-    let out = Command::new("curl")
-        .args(["-fsSL", url])
-        .output()
-        .with_context(|| format!("failed to launch curl for {url}"))?;
-    if !out.status.success() {
-        bail!("failed to fetch {url}");
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
 /// Download `url` to `dest` via `curl`, failing the whole upgrade on error.
 fn download(url: &str, dest: &Path) -> Result<()> {
-    let status = Command::new("curl")
-        .arg("-fsSL")
+    let status = util::curl()
         .arg(url)
         .arg("-o")
         .arg(dest)
@@ -686,15 +786,118 @@ fn run_shell(command: &str) -> Result<()> {
     Ok(())
 }
 
-/// Prompt the user for a yes/no answer, defaulting to "no" on empty input.
-/// Accepts English and French affirmatives (`y`/`yes`, `o`/`oui`).
-fn confirm(prompt: &str) -> Result<bool> {
-    print!("{prompt} [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_lowercase().as_str(),
-        "y" | "yes" | "o" | "oui"
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn workdir_is_private_unique_and_cleaned() {
+        let a = prepare_workdir("9.9.9").unwrap();
+        let b = prepare_workdir("9.9.9").unwrap();
+        assert_ne!(a.path(), b.path());
+        let mode = fs::metadata(a.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let kept = a.path().to_path_buf();
+        fs::write(kept.join("x"), b"x").unwrap();
+        drop(a);
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn sha256_policy() {
+        let dir = prepare_workdir("9.9.8").unwrap();
+        let f = dir.path().join("f");
+        fs::write(&f, b"abc").unwrap();
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(check_sha256(&f, Some(good), true).is_ok());
+        assert!(check_sha256(&f, Some(&good.to_uppercase()), true).is_ok());
+        assert!(check_sha256(&f, Some("00"), true).is_err());
+        // Missing hash: refused for a signed manifest, tolerated with --allow-unsigned.
+        assert!(check_sha256(&f, None, true).is_err());
+        assert!(check_sha256(&f, Some("  "), true).is_err());
+        assert!(check_sha256(&f, None, false).is_ok());
+    }
+
+    #[test]
+    fn file_install_is_atomic_and_keeps_symlinks() {
+        let dir = prepare_workdir("9.9.7").unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("usr/lib/os-release"), b"old").unwrap();
+        std::os::unix::fs::symlink("../usr/lib/os-release", root.join("etc/os-release")).unwrap();
+        // Source served from a file:// URL is refused (https only)…
+        let src = dir.path().join("src");
+        fs::write(&src, b"new").unwrap();
+        let file = FileInstruction {
+            url: Some(format!("file://{}", src.display())),
+            path: Some(root.join("etc/os-release").display().to_string()),
+            dest: None,
+            mode: Some("0640".into()),
+            sha256: None,
+        };
+        assert!(apply_file("https://invalid.invalid", dir.path(), file, false).is_err());
+        // …and a failed install leaves the destination untouched.
+        assert_eq!(fs::read(root.join("usr/lib/os-release")).unwrap(), b"old");
+        assert!(root.join("etc/os-release").is_symlink());
+
+        // Successful install: content + mode replaced, symlink kept, nothing staged left.
+        let link = root.join("etc/os-release").display().to_string();
+        install_atomic(&src, &link, Some("0640")).unwrap();
+        assert!(root.join("etc/os-release").is_symlink());
+        assert_eq!(fs::read(root.join("usr/lib/os-release")).unwrap(), b"new");
+        let mode = fs::metadata(root.join("usr/lib/os-release")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // New file in a directory that does not exist yet.
+        let fresh = root.join("etc/virtuaos/new.conf").display().to_string();
+        install_atomic(&src, &fresh, None).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+        // A bad mode fails WITHOUT touching the destination or leaving a staged file.
+        fs::write(&src, b"newer").unwrap();
+        assert!(install_atomic(&src, &fresh, Some("not-a-mode")).is_err());
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+        let leftovers: Vec<_> = fs::read_dir(root.join("etc/virtuaos"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("virtuaos-new"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    /// Every release folder from 1.0.4 on must be publishable as is: its
+    /// manifest parses with the engine's own types, is bound to its folder's
+    /// version, and pins every file with the sha256 of the local copy (what
+    /// sign-release.sh writes) — catches an asset edited after signing.
+    #[test]
+    fn release_manifests_are_complete() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../releases");
+        let mut checked = 0;
+        for entry in fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            let folder = dir.file_name().unwrap().to_string_lossy().to_string();
+            let manifest = dir.join("upgrade.instruction");
+            if !manifest.is_file()
+                || compare_versions(&folder, "1.0.4") == Some(Ordering::Less)
+            {
+                continue;
+            }
+            let text = fs::read_to_string(&manifest).unwrap();
+            let ins: UpgradeInstruction = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+            let v = ins.version.clone().unwrap_or_else(|| panic!("{folder}: no version"));
+            assert_eq!(version::numeric(&v), folder, "{folder}: version {v}");
+            for f in ins.files.iter().flatten().chain(ins.downloads.iter().flatten()) {
+                let p = f.path.as_deref().or(f.dest.as_deref()).unwrap();
+                let local = dir.join(p.trim_start_matches('/'));
+                let want = f.sha256.as_deref().unwrap_or_else(|| panic!("{folder}{p}: no sha256"));
+                assert!(check_sha256(&local, Some(want), true).is_ok(), "{folder}{p}: stale sha256");
+            }
+            for s in ins.downloaded_scripts.iter().flatten() {
+                assert!(s.sha256.is_some(), "{folder}: script {} has no sha256", s.url);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 2, "expected releases 1.0.4 and 1.0.5");
+    }
 }

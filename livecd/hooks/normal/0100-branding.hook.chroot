@@ -5,7 +5,7 @@
 # =============================================================================
 set -euo pipefail
 
-VIRTUAOS_VERSION="1.0.4"
+VIRTUAOS_VERSION="1.0.5-BETA"
 
 echo "[VirtuaOS] Applying system branding…"
 
@@ -59,7 +59,9 @@ ff02::2     ip6-allrouters
 HOSTS
 
 # ── /etc/issue (shown before login prompt) ───────────────────────────────────
-cat > /etc/issue <<'ISSUE'
+# (unquoted heredocs: the banner has no shell metacharacter, and the version
+#  follows VIRTUAOS_VERSION instead of being typed a second and third time)
+cat > /etc/issue <<ISSUE
 
   ██╗   ██╗██╗██████╗ ████████╗██╗   ██╗ █████╗  ██████╗ ███████╗
   ██║   ██║██║██╔══██╗╚══██╔══╝██║   ██║██╔══██╗██╔═══██╗██╔════╝
@@ -68,13 +70,13 @@ cat > /etc/issue <<'ISSUE'
    ╚████╔╝ ██║██║  ██║   ██║   ╚██████╔╝██║  ██║╚██████╔╝███████║
     ╚═══╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝
 
-  Version 1.0.4  •  Powered by Debian 13 Trixie  •  x86_64
+  Version ${VIRTUAOS_VERSION}  •  Powered by Debian 13 Trixie  •  x86_64
 
 ISSUE
 
 # ── /etc/issue.net (shown for SSH) ───────────────────────────────────────────
-cat > /etc/issue.net <<'ISSUENET'
-VirtuaOS 1.0.4 — Powered by Debian 13 Trixie
+cat > /etc/issue.net <<ISSUENET
+VirtuaOS ${VIRTUAOS_VERSION} — Powered by Debian 13 Trixie
 Web Panel: http://<IP>:8441
 ISSUENET
 

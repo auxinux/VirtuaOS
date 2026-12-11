@@ -102,7 +102,7 @@ for _arg in "$@"; do
     esac
 done
 
-VERSION="1.0.4"
+VERSION="1.0.5-BETA"
 TARGET="/mnt/target"
 LIVE_ROOT="/"
 LOG="/var/log/virtuaos-install.log"
@@ -180,6 +180,9 @@ HOSTNAME="virtuaos"
 DISK=""
 TZ="UTC"
 ROOT_PASSWORD=""
+# Password of the `virtua` shell user. Empty = same as root (the admin's
+# explicit choice, and the behaviour of answer files that predate it).
+SHELL_PASSWORD=""
 ADMIN_PASSWORD=""
 # Network (empty NET_IFACE = leave the default DHCP link the live env set up)
 NET_IFACE=""
@@ -213,6 +216,9 @@ PROGRESS_STEP=""
 # abort the install. status = running | done | failed.
 write_progress_status() {
     local status="$1" detail="${2:-}"
+    # One key=value per line: a multi-line detail (e.g. a multi-line
+    # BASH_COMMAND from the ERR trap) must not inject extra keys.
+    detail="${detail//$'\n'/ }"
     {
         echo "pct=${PROGRESS_PCT}"
         echo "label=${PROGRESS_STEP}"
@@ -259,6 +265,7 @@ die() {
     fi
     whiptail --title "$(t 'VirtuaOS Installer — ERROR' 'VirtuaOS Installer — ERREUR')" \
         --msgbox "$*" 12 72
+    cleanup_mounts 2>/dev/null || true   # no-op before the target is mounted
     exit 1
 }
 
@@ -481,7 +488,7 @@ choose_hostname() {
         3>&1 1>&2 2>&3) || exit 0
     HOSTNAME="${HOSTNAME,,}"
     [[ "${HOSTNAME}" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || \
-        die "$(t 'Invalid hostname.' 'Nom dhôte invalide.')"
+        die "$(t 'Invalid hostname.' "Nom d'hôte invalide.")"
 }
 
 # ── Step 3b : Timezone ───────────────────────────────────────────────────────
@@ -663,6 +670,28 @@ choose_passwords() {
     # subshell and returns an empty string. Treat empty as Cancel here, BEFORE
     # any disk is touched.
     [[ -n "${ROOT_PASSWORD}" ]] || exit 0
+
+    # `virtua` (sudo, docker, libvirt) gets its own password by default; the
+    # admin may still choose to reuse the root password.
+    local rc=0
+    whiptail --title "$(t 'Shell user virtua' 'Utilisateur shell virtua')" \
+        --yes-button "$(t 'Separate password' 'Mot de passe distinct')" \
+        --no-button "$(t 'Same as root' 'Identique à root')" \
+        --yesno "$(t \
+            'The shell user virtua (sudo, docker, libvirt) can have its own password (recommended),\nor reuse the root password.' \
+            "L'utilisateur shell virtua (sudo, docker, libvirt) peut avoir son propre mot de passe (recommandé),\nou reprendre celui de root.")" \
+        11 76 || rc=$?
+    case "${rc}" in
+        0)
+            SHELL_PASSWORD=$(prompt_password \
+                "$(t 'Password of user virtua' "Mot de passe de l'utilisateur virtua")" \
+                "$(t 'Enter a password for the virtua shell user.\nMin 12 chars, must contain a letter and a digit:' \
+                    "Entrez un mot de passe pour l'utilisateur virtua.\nMin 12 caractères, doit contenir une lettre et un chiffre :")")
+            [[ -n "${SHELL_PASSWORD}" ]] || exit 0
+            ;;
+        1)   SHELL_PASSWORD="" ;;
+        *)   exit 0 ;;
+    esac
 
     ADMIN_PASSWORD=$(prompt_password \
         "$(t 'Admin password (web panel)' 'Mot de passe admin (panneau web)')" \
@@ -856,21 +885,27 @@ partition_and_format() {
 
 # ── Step 6 : Copy live filesystem to target ──────────────────────────────────
 copy_system() {
-    # Count files for ETA display (quick estimate)
-    progress 22 "$(t 'Counting files to copy...' 'Comptage des fichiers à copier...')" ""
-    local total_files
-    total_files=$(find / \
-        -not -path '/proc/*' -not -path '/sys/*' -not -path '/dev/*' \
-        -not -path '/run/*'  -not -path '/mnt/*' -not -path '/cdrom/*' \
-        -not -path '/lib/live/mount/*' \
-        2>/dev/null | wc -l || echo "?")
+    # Size of the live root (one pass, same filesystem only: no /proc, /sys,
+    # /dev, /run walk) — the real denominator of the copy progress bar.
+    progress 22 "$(t 'Measuring the system to copy...' 'Mesure du système à copier...')" ""
+    local total_mb
+    total_mb="$(du -sxm / 2>/dev/null | cut -f1 || true)"
+    [[ "${total_mb}" =~ ^[0-9]+$ && "${total_mb}" -gt 0 ]] || total_mb=3000
 
     progress 25 "$(t 'Copying system files...' 'Copie des fichiers système...')" \
-        "$(t "~${total_files} files — this takes 3-8 minutes" "~${total_files} fichiers — cela prend 3 à 8 minutes")"
+        "$(t "~${total_mb} MB — this takes 3-8 minutes" "~${total_mb} Mo — cela prend 3 à 8 minutes")"
+
+    # Space already used on the fresh target (ext4 journal…), so the bar starts at 0.
+    local base_mb
+    base_mb="$(df -BM --output=used "${TARGET}" 2>/dev/null | tail -1 | tr -dc '0-9' || true)"
+    [[ -n "${base_mb}" ]] || base_mb=0
 
     # Run rsync in background. CRITICAL: exclude lxcfs (FUSE) — it generates
     # thousands of "No data available" errors that can mask real problems.
+    # --one-file-system: copy the live root only, never a filesystem the user
+    # mounted during the live session (NFS share, another disk…).
     rsync -aAXH \
+        --one-file-system \
         --ignore-errors \
         --ignore-missing-args \
         --exclude='/proc'    --exclude='/proc/*' \
@@ -903,9 +938,13 @@ copy_system() {
     local dot=0
     local dots=("." ".." "...")
     while kill -0 "${rsync_pid}" 2>/dev/null; do
+        # df is O(1); the old `du -sm ${TARGET}` re-walked the whole target
+        # every 4 s and competed with rsync for I/O.
         local written_mb=0
-        written_mb=$(du -sm "${TARGET}" 2>/dev/null | cut -f1 || echo 0)
-        local pct=$(( 25 + written_mb * 47 / 3000 ))
+        written_mb="$(df -BM --output=used "${TARGET}" 2>/dev/null | tail -1 | tr -dc '0-9' || true)"
+        [[ -n "${written_mb}" ]] || written_mb=0
+        written_mb=$(( written_mb > base_mb ? written_mb - base_mb : 0 ))
+        local pct=$(( 25 + written_mb * 47 / total_mb ))
         [[ ${pct} -gt 72 ]] && pct=72
         progress ${pct} \
             "$(t 'Copying system files...' 'Copie des fichiers système...')" \
@@ -1027,6 +1066,26 @@ configure_network() {
     local file="${nmdir}/${conn_id}.nmconnection"
     local uuid; uuid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
 
+    # GKeyFile string escaping for the PSK: a raw backslash ("pa\ss") is read
+    # as an escape sequence — wrong key, or a profile NetworkManager refuses to
+    # load (no network at first boot). Leading/trailing blanks are stripped
+    # unless written as \s.
+    local psk="${WIFI_PASSWORD//\\/\\\\}"
+    [[ "${psk}" == " "* ]] && psk="\\s${psk# }"
+    [[ "${psk}" == *" " ]] && psk="${psk% }\\s"
+
+    # SSID: plain string, except when it holds a character the keyfile format
+    # gives a meaning to (backslash, ';', leading/trailing blank) — then use
+    # NetworkManager's decimal byte-list form ("97;59;98;"), which needs no
+    # escaping at all.
+    local ssid="${WIFI_SSID}"
+    if [[ "${ssid}" == *[\\\;]* || "${ssid}" == " "* || "${ssid}" == *" " ]]; then
+        ssid="$(printf '%s' "${WIFI_SSID}" | od -An -v -tu1 | tr -s ' \n' ' ' \
+                | sed -e 's/^ //' -e 's/ $//' -e 's/ /;/g' -e 's/$/;/')"
+    fi
+
+    # Private from creation (it holds the WiFi key), not chmod'ed afterwards.
+    ( umask 077; : > "${file}" )
     {
         echo "[connection]"
         echo "id=${conn_id}"
@@ -1038,12 +1097,12 @@ configure_network() {
         if [[ "${NET_KIND}" == "wifi" ]]; then
             echo "[wifi]"
             echo "mode=infrastructure"
-            echo "ssid=${WIFI_SSID}"
+            echo "ssid=${ssid}"
             echo ""
             if [[ -n "${WIFI_PASSWORD}" ]]; then
                 echo "[wifi-security]"
                 echo "key-mgmt=wpa-psk"
-                echo "psk=${WIFI_PASSWORD}"
+                echo "psk=${psk}"
                 echo ""
             fi
         fi
@@ -1166,15 +1225,40 @@ EOF
         || die "$(t 'Failed to set the root password.' 'Échec de la définition du mot de passe root.')"
     log "Root password set"
     if grep -q "^virtua:" "${TARGET}/etc/passwd" 2>/dev/null; then
-        printf 'virtua:%s\n' "${ROOT_PASSWORD}" | chpasswd --root "${TARGET}" >> "${LOG}" 2>&1 \
+        printf 'virtua:%s\n' "${SHELL_PASSWORD:-${ROOT_PASSWORD}}" | chpasswd --root "${TARGET}" >> "${LOG}" 2>&1 \
             || die "$(t 'Failed to set the virtua user password.' 'Échec de la définition du mot de passe de virtua.')"
-        log "Shell user virtua password set"
+        if [[ -n "${SHELL_PASSWORD}" ]]; then
+            log "Shell user virtua password set (separate password)"
+        else
+            log "Shell user virtua password set (same as root, by choice)"
+        fi
     fi
 
     # Live-only passwordless sudo must never reach the installed system: virtua
     # keeps sudo through the `sudo` group, WITH its password.
     rm -f "${TARGET}/etc/sudoers.d/90-virtuaos-virtua"
     log "Live NOPASSWD sudoers removed from target"
+
+    # SSH policy, written explicitly. At every live boot live-config rewrites
+    # sshd_config to "PasswordAuthentication no", and rsync copied that into the
+    # target: with no key provisioned, the installed server could not be reached
+    # over SSH at all. Debian's sshd_config includes sshd_config.d/*.conf FIRST,
+    # and sshd keeps the first value it reads, so this file wins.
+    if [[ -d "${TARGET}/etc/ssh" ]]; then
+        mkdir -p "${TARGET}/etc/ssh/sshd_config.d"
+        cat > "${TARGET}/etc/ssh/sshd_config.d/10-virtuaos.conf" <<'SSHEOF'
+# VirtuaOS — SSH access policy (installer). Users log in with their password;
+# root only with a key (Debian default). Edit, then: systemctl reload ssh
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+SSHEOF
+        chmod 0644 "${TARGET}/etc/ssh/sshd_config.d/10-virtuaos.conf"
+        # Also undo the live-only edit in the main file, so it reads as Debian's.
+        sed -i 's/^PasswordAuthentication no$/#PasswordAuthentication yes/' \
+            "${TARGET}/etc/ssh/sshd_config" 2>/dev/null || true
+        log "SSH policy written (password logins for users, root by key only)"
+    fi
 
     # AuxiNux web panel admin password — write to a one-shot seed file consumed
     # at first boot by virtuaos-firstboot before the API starts the DB.
@@ -1210,7 +1294,7 @@ EOF
 # /etc/fstab — generated by VirtuaOS installer
 UUID=${root_uuid}  /          ext4  errors=remount-ro  0  1
 UUID=${efi_uuid}   /boot/efi  vfat  umask=0077         0  2
-tmpfs              /tmp       tmpfs defaults,nosuid    0  0
+tmpfs              /tmp       tmpfs defaults,nosuid,nodev  0  0
 EOF
 
     # ── apt sources → AuxiNux Debian mirror ──────────────────────────────────
@@ -1435,6 +1519,13 @@ finalize() {
     progress 98 "$(t 'Unmounting filesystems...' 'Démontage des systèmes de fichiers...')" ""
     log "Unmounting..."
     sync
+    # Clean recursive unmount first: it returns only once everything is written
+    # (the user is about to pull the USB stick / reboot). Lazy detach is only
+    # the fallback when something still holds the target.
+    if umount -R "${TARGET}" 2>/dev/null; then
+        return 0
+    fi
+    log "WARN: clean unmount failed — falling back to lazy unmount"
     umount -lf "${TARGET}/dev/pts" 2>/dev/null || true
     umount -lf "${TARGET}/dev"     2>/dev/null || true
     umount -lf "${TARGET}/proc"    2>/dev/null || true
@@ -1453,8 +1544,14 @@ mkdir -p /var/log
 # the first '=' so passwords may contain '='. The file is removed once loaded.
 load_answers() {
     [[ -f "${CONF_FILE}" ]] || die "config file ${CONF_FILE} not found"
-    local key val
-    while IFS='=' read -r key val; do
+    # Split on the FIRST '=' by hand. `IFS='=' read -r key val` silently drops
+    # a single trailing '=' ("pw=abc=" gave val "abc"): a password ending in
+    # '=' was installed truncated and the user was locked out.
+    local line key val
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ "${line}" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
         case "${key}" in
             ui_lang)        UI_LANG="${val}" ;;
             lang_code)      LANG_CODE="${val}" ;;
@@ -1471,15 +1568,49 @@ load_answers() {
             net_gateway)    NET_GATEWAY="${val}" ;;
             net_dns)        NET_DNS="${val}" ;;
             root_password)  ROOT_PASSWORD="${val}" ;;
+            shell_password) SHELL_PASSWORD="${val}" ;;
             admin_password) ADMIN_PASSWORD="${val}" ;;
         esac
     done < "${CONF_FILE}"
     rm -f "${CONF_FILE}" 2>/dev/null || true   # plaintext passwords — drop it first
+    validate_answers
     [[ -b "${DISK}" ]] || die "disk ${DISK} not found"
     # The front-end validates the disk, but re-check here: never wipe a disk
     # that the detector does not list as an eligible internal disk.
     /usr/local/sbin/virtuaos-detect-disks 2>/dev/null | awk -F'\t' '{print $1}' | grep -qx -- "${DISK}" \
         || die "disk ${DISK} is not an eligible internal disk (live medium / USB / too small)"
+}
+
+# Backend answers end up in file names, config files and one chroot command
+# line: accept only the shapes the wizard can produce (defence in depth — the
+# front-end validates too, but this script is what runs as root on the disk).
+validate_answers() {
+    local re_ip='[0-9]{1,3}(\.[0-9]{1,3}){3}'
+    [[ "${UI_LANG}" == "fr" ]] || UI_LANG="en"
+    [[ "${LANG_CODE}" =~ ^[a-z]{2,3}_[A-Z]{2}\.UTF-8$ ]] || die "invalid locale: ${LANG_CODE}"
+    [[ "${KEYMAP}" =~ ^[a-z]{2}(-[a-z]{1,8})?$ ]]        || die "invalid keymap: ${KEYMAP}"
+    HOSTNAME="${HOSTNAME,,}"
+    [[ "${HOSTNAME}" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]     || die "invalid hostname: ${HOSTNAME}"
+    [[ "${TZ}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$ ]] || die "invalid timezone: ${TZ}"
+    [[ -z "${NET_IFACE}" || "${NET_IFACE}" =~ ^[A-Za-z0-9_.@-]{1,15}$ ]] || die "invalid interface: ${NET_IFACE}"
+    if [[ -n "${SHELL_PASSWORD}" ]] && { (( ${#SHELL_PASSWORD} < 12 )) \
+         || ! [[ "${SHELL_PASSWORD}" =~ [A-Za-z] && "${SHELL_PASSWORD}" =~ [0-9] ]]; }; then
+        die "virtua password does not meet the policy (12+ chars, a letter and a digit)"
+    fi
+    [[ "${NET_KIND}" == "wifi" ]]     || NET_KIND="ethernet"
+    # Static without an address (form cancelled) = DHCP, as before.
+    [[ "${NET_METHOD}" == "static" && -n "${NET_ADDRESS}" ]] || NET_METHOD="dhcp"
+    if [[ "${NET_METHOD}" == "static" ]]; then
+        [[ "${NET_ADDRESS}" =~ ^${re_ip}/[0-9]{1,2}$ ]]              || die "invalid address: ${NET_ADDRESS}"
+        [[ -z "${NET_GATEWAY}" || "${NET_GATEWAY}" =~ ^${re_ip}$ ]]  || die "invalid gateway: ${NET_GATEWAY}"
+        [[ -z "${NET_DNS}" || "${NET_DNS}" =~ ^(${re_ip}[ ,]*)+$ ]]  || die "invalid DNS list: ${NET_DNS}"
+    fi
+    if [[ "${NET_KIND}" == "wifi" ]] && (( $(printf '%s' "${WIFI_SSID}" | wc -c) > 32 )); then
+        die "invalid WiFi SSID (more than 32 bytes)"
+    fi
+    if [[ -n "${WIFI_PASSWORD}" ]] && (( ${#WIFI_PASSWORD} < 8 || ${#WIFI_PASSWORD} > 63 )); then
+        die "invalid WiFi password length (8-63)"
+    fi
 }
 
 if ${BACKEND_MODE}; then
@@ -1502,15 +1633,20 @@ if [[ "${AUTO_MODE}" == "false" ]]; then
 
     # Build a one-line network summary for the confirmation screen.
     NET_SUMMARY="$(net_summary)"
+    if [[ -n "${SHELL_PASSWORD}" ]]; then
+        SHELL_PW_EN="separate password"; SHELL_PW_FR="mot de passe distinct"
+    else
+        SHELL_PW_EN="same password as root"; SHELL_PW_FR="même mot de passe que root"
+    fi
 
     # Final summary (bilingual)
     whiptail \
         --title "$(t 'Summary' 'Récapitulatif')" \
-        --yes-button "$(t 'Start Installation' 'Lancer linstallation')" \
+        --yes-button "$(t 'Start Installation' "Lancer l'installation")" \
         --no-button "$(t 'Cancel' 'Annuler')" \
         --yesno "$(t \
-            "VirtuaOS ${VERSION} will be installed with:\n\n  • Disk       : ${DISK}\n  • Hostname   : ${HOSTNAME}\n  • Language   : ${LANG_CODE}\n  • Keyboard   : ${KEYMAP}\n  • Timezone   : ${TZ}\n  • Network    : ${NET_SUMMARY}\n  • Shell user : virtua (password you set)\n  • Web admin  : admin (password you set)\n\nFINAL WARNING — all disk data will be lost." \
-            "VirtuaOS ${VERSION} va être installé avec :\n\n  • Disque     : ${DISK}\n  • Hostname   : ${HOSTNAME}\n  • Langue     : ${LANG_CODE}\n  • Clavier    : ${KEYMAP}\n  • Fuseau     : ${TZ}\n  • Réseau     : ${NET_SUMMARY}\n  • Shell user : virtua (mot de passe choisi)\n  • Web admin  : admin (mot de passe choisi)\n\nDERNIER AVERTISSEMENT — toutes les données du disque seront perdues.")" \
+            "VirtuaOS ${VERSION} will be installed with:\n\n  • Disk       : ${DISK}\n  • Hostname   : ${HOSTNAME}\n  • Language   : ${LANG_CODE}\n  • Keyboard   : ${KEYMAP}\n  • Timezone   : ${TZ}\n  • Network    : ${NET_SUMMARY}\n  • Shell user : virtua (${SHELL_PW_EN})\n  • Web admin  : admin (password you set)\n\nFINAL WARNING — all disk data will be lost." \
+            "VirtuaOS ${VERSION} va être installé avec :\n\n  • Disque     : ${DISK}\n  • Hostname   : ${HOSTNAME}\n  • Langue     : ${LANG_CODE}\n  • Clavier    : ${KEYMAP}\n  • Fuseau     : ${TZ}\n  • Réseau     : ${NET_SUMMARY}\n  • Shell user : virtua (${SHELL_PW_FR})\n  • Web admin  : admin (mot de passe choisi)\n\nDERNIER AVERTISSEMENT — toutes les données du disque seront perdues.")" \
         23 74 || exit 0
 else
     # In AUTO mode we still need a non-default admin password to be safe.
@@ -1518,6 +1654,9 @@ else
     choose_disk  # auto-picks first internal disk + confirmation
     log "AUTO mode: disk=${DISK} lang=${LANG_CODE} kb=${KEYMAP} hostname=${HOSTNAME} tz=${TZ}"
 fi
+
+# Same shape checks as the backend path (free-text gateway / DNS / WiFi key).
+validate_answers
 
 fi   # end: interactive/auto vs backend answer collection
 
@@ -1530,7 +1669,7 @@ log "═══ VirtuaOS ${VERSION} installation started ═══"
 [[ -n "${ROOT_PASSWORD}" ]] || die "$(t 'No root password provided — nothing was changed on disk.' \
                                        'Aucun mot de passe root fourni — aucun disque modifié.')"
 
-progress 1 "$(t 'Starting installation...' 'Démarrage de linstallation...')" ""
+progress 1 "$(t 'Starting installation...' "Démarrage de l'installation...")" ""
 partition_and_format
 copy_system
 configure_target

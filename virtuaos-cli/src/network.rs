@@ -37,11 +37,23 @@ fn nmcli(args: &[&str]) -> Result<String> {
     if !out.status.success() {
         bail!(
             "nmcli {} failed: {}",
-            args.join(" "),
+            redact(args).join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Arguments safe to print: the value following `password` (WiFi key) is
+/// masked so an nmcli failure never echoes the secret to the terminal/journal.
+fn redact<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut mask = false;
+    for a in args {
+        out.push(if mask { "********" } else { *a });
+        mask = *a == "password";
+    }
+    out
 }
 
 /// `nmcli -t` terse output escapes ':' as '\:'. Split honoring the escaping.
@@ -65,9 +77,7 @@ fn nm_split(line: &str) -> Vec<String> {
     out
 }
 
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
+use crate::util::is_root;
 
 // ── status ──────────────────────────────────────────────────────────────────
 
@@ -241,7 +251,7 @@ fn config_wizard() -> Result<()> {
             println!("{} {r}", "⚠".yellow());
         }
         let ans = prompt("Continue anyway? / Continuer quand même ? [y/N] ")?;
-        if !matches!(ans.to_lowercase().as_str(), "y" | "yes" | "o" | "oui") {
+        if !crate::util::is_yes(&ans) {
             println!("Aborted.");
             return Ok(());
         }
@@ -249,6 +259,7 @@ fn config_wizard() -> Result<()> {
 
     let mut ssid = String::new();
     let mut wifi_pw = String::new();
+    let mut key_mgmt = "wpa-psk";
 
     // 2. WiFi: scan + join.
     if kind == "wifi" {
@@ -266,7 +277,7 @@ fn config_wizard() -> Result<()> {
             &dev,
         ])?;
         let mut seen = std::collections::HashSet::new();
-        let mut nets: Vec<(String, String, bool)> = Vec::new();
+        let mut nets: Vec<(String, String, bool, String)> = Vec::new();
         for l in scan.lines() {
             let f = nm_split(l);
             let s = f.first().map(|x| x.trim()).unwrap_or("");
@@ -276,21 +287,22 @@ fn config_wizard() -> Result<()> {
             let sig = f.get(1).cloned().unwrap_or_default();
             let sec = f.get(2).map(|x| x.trim()).unwrap_or("");
             let secured = !(sec.is_empty() || sec == "--");
-            nets.push((s.to_string(), sig, secured));
+            nets.push((s.to_string(), sig, secured, sec.to_string()));
         }
         if nets.is_empty() {
             bail!("No WiFi network found on {dev}.");
         }
         let labels: Vec<String> = nets
             .iter()
-            .map(|(s, sig, sec)| format!("{:<28} {:>3}% {}", s, sig, if *sec { "🔒" } else { "" }))
+            .map(|(s, sig, sec, _)| format!("{:<28} {:>3}% {}", s, sig, if *sec { "🔒" } else { "" }))
             .collect();
         let wi = choose("WiFi networks / Réseaux WiFi:", &labels)?;
         ssid = nets[wi].0.clone();
+        key_mgmt = key_mgmt_for(&nets[wi].3);
         if nets[wi].2 {
-            wifi_pw = prompt("WiFi password / Mot de passe WiFi: ")?;
-            if wifi_pw.chars().count() < 8 {
-                bail!("WiFi password must be at least 8 characters.");
+            wifi_pw = crate::util::prompt_secret("WiFi password / Mot de passe WiFi: ")?;
+            if !(8..=63).contains(&wifi_pw.chars().count()) {
+                bail!("WiFi password must be 8 to 63 characters.");
             }
         }
     }
@@ -322,7 +334,8 @@ fn config_wizard() -> Result<()> {
         }
     }
 
-    apply(&dev, &kind, &ssid, &wifi_pw, method == 1, &addr, &gw, &dns)?;
+    let wifi = Wifi { ssid: &ssid, psk: &wifi_pw, key_mgmt };
+    apply(&dev, &kind, &wifi, method == 1, &addr, &gw, &dns)?;
     println!("\n{} {}", "✓".green(), "Network applied and saved.".bold());
     println!("{}", "Run `virtuaos network` to verify.".dimmed());
     Ok(())
@@ -365,30 +378,141 @@ fn carries_ssh(dev: &str) -> bool {
 /// connection profile for `dev` and bring it up. Any previous profile we
 /// created for this device is deleted first so the result is deterministic
 /// regardless of what was configured before.
-#[allow(clippy::too_many_arguments)]
+///
+/// If the new profile cannot be created or activated (wrong WiFi key, typo in
+/// the address, link down…), the previous `virtuaos-<dev>` profile is put back
+/// and re-activated: a failed reconfiguration must not leave a remote host
+/// with no profile at all.
+/// WiFi network to join (unused for ethernet).
+struct Wifi<'a> {
+    ssid: &'a str,
+    psk: &'a str,
+    /// NetworkManager key-mgmt: "wpa-psk" (WPA/WPA2, WPA2/WPA3 transition) or "sae".
+    key_mgmt: &'a str,
+}
+
+/// key-mgmt for a scanned SECURITY field: SAE only for WPA3-only networks.
+fn key_mgmt_for(security: &str) -> &'static str {
+    if security.contains("WPA3") && !security.contains("WPA2") && !security.contains("WPA1") {
+        "sae"
+    } else {
+        "wpa-psk"
+    }
+}
+
+/// GKeyFile string value: `\` doubled, leading/trailing blank written as `\s`.
+fn keyfile_string(v: &str) -> String {
+    let mut out = v.replace('\\', "\\\\");
+    if out.starts_with(' ') {
+        out.replace_range(0..1, "\\s");
+    }
+    if out.ends_with(' ') {
+        out.pop();
+        out.push_str("\\s");
+    }
+    out
+}
+
+/// SSID for a keyfile: plain, or NetworkManager's byte list ("97;59;98;") when
+/// it holds a character the format gives a meaning to.
+fn keyfile_ssid(ssid: &str) -> String {
+    if ssid.contains(['\\', ';']) || ssid.starts_with(' ') || ssid.ends_with(' ') {
+        ssid.bytes().map(|b| format!("{b};")).collect()
+    } else {
+        ssid.to_string()
+    }
+}
+
+/// NetworkManager keyfile of a WiFi profile. Written root-only (0600) and
+/// loaded from disk, so the key never appears on a command line (`ps`,
+/// /proc/<pid>/cmdline) as it did with `nmcli … password <key>`.
+fn wifi_keyfile(con: &str, uuid: &str, dev: &str, wifi: &Wifi) -> String {
+    let mut k = format!(
+        "[connection]\nid={con}\nuuid={uuid}\ntype=wifi\ninterface-name={dev}\nautoconnect=true\n\n\
+         [wifi]\nmode=infrastructure\nssid={}\n\n",
+        keyfile_ssid(wifi.ssid)
+    );
+    if !wifi.psk.is_empty() {
+        k.push_str(&format!(
+            "[wifi-security]\nkey-mgmt={}\npsk={}\n\n",
+            wifi.key_mgmt,
+            keyfile_string(wifi.psk)
+        ));
+    }
+    k.push_str("[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n");
+    k
+}
+
 fn apply(
     dev: &str,
     kind: &str,
-    ssid: &str,
-    wifi_pw: &str,
+    wifi: &Wifi,
     is_static: bool,
     addr: &str,
     gw: &str,
     dns: &str,
 ) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let con = format!("virtuaos-{dev}");
+    let keyfile = format!("/etc/NetworkManager/system-connections/{con}.nmconnection");
+    let previous = std::fs::read(&keyfile).ok();
+
+    let result = configure(&con, &keyfile, dev, kind, wifi, is_static, addr, gw, dns);
+    if let Err(e) = result {
+        let _ = nmcli(&["connection", "delete", &con]);
+        let Some(previous) = previous else {
+            return Err(e);
+        };
+        // Keyfiles must be root-only or NetworkManager ignores them.
+        let restored = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&keyfile)
+            .and_then(|mut f| f.write_all(&previous));
+        let _ = nmcli(&["connection", "reload"]);
+        let _ = nmcli(&["connection", "up", &con]);
+        return match restored {
+            Ok(()) => Err(e.context(format!("previous profile `{con}` restored"))),
+            Err(io) => Err(e.context(format!("could not restore previous profile `{con}`: {io}"))),
+        };
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure(
+    con: &str,
+    keyfile: &str,
+    dev: &str,
+    kind: &str,
+    wifi: &Wifi,
+    is_static: bool,
+    addr: &str,
+    gw: &str,
+    dns: &str,
+) -> Result<()> {
     // Replace any previous profile we created so settings are deterministic.
-    let _ = nmcli(&["connection", "delete", &con]);
+    let _ = nmcli(&["connection", "delete", con]);
 
     if kind == "wifi" {
-        let mut args = vec![
-            "device", "wifi", "connect", ssid, "ifname", dev, "name", &con,
-        ];
-        if !wifi_pw.is_empty() {
-            args.push("password");
-            args.push(wifi_pw);
+        use std::os::unix::fs::OpenOptionsExt;
+        let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map(|u| u.trim().to_string())
+            .map_err(|e| anyhow!("cannot generate a connection UUID: {e}"))?;
+        let _ = std::fs::remove_file(keyfile);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(keyfile)
+            .and_then(|mut f| f.write_all(wifi_keyfile(con, &uuid, dev, wifi).as_bytes()))
+            .map_err(|e| anyhow!("cannot write {keyfile}: {e}"))?;
+        if nmcli(&["connection", "load", keyfile]).is_err() {
+            nmcli(&["connection", "reload"])?;
         }
-        nmcli(&args)?;
     } else {
         nmcli(&[
             "connection",
@@ -398,7 +522,7 @@ fn apply(
             "ifname",
             dev,
             "con-name",
-            &con,
+            con,
             "autoconnect",
             "yes",
         ])?;
@@ -408,7 +532,7 @@ fn apply(
         let mut args = vec![
             "connection",
             "modify",
-            &con,
+            con,
             "ipv4.method",
             "manual",
             "ipv4.addresses",
@@ -428,7 +552,7 @@ fn apply(
         nmcli(&[
             "connection",
             "modify",
-            &con,
+            con,
             "ipv4.method",
             "auto",
             "ipv4.addresses",
@@ -440,6 +564,40 @@ fn apply(
         ])?;
     }
 
-    nmcli(&["connection", "up", &con])?;
+    nmcli(&["connection", "up", con])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_is_redacted() {
+        let args = ["device", "wifi", "connect", "ssid", "password", "s3cret-key", "name", "c"];
+        let shown = redact(&args).join(" ");
+        assert!(!shown.contains("s3cret-key"));
+        assert_eq!(shown, "device wifi connect ssid password ******** name c");
+    }
+
+    #[test]
+    fn wifi_keyfile_escaping() {
+        let w = Wifi { ssid: "Café;net", psk: " pa\\ss=word ", key_mgmt: "wpa-psk" };
+        let k = wifi_keyfile("virtuaos-wlan0", "u-1", "wlan0", &w);
+        assert!(k.contains("\nssid=67;97;102;195;169;59;110;101;116;\n"));
+        assert!(k.contains("\npsk=\\spa\\\\ss=word\\s\n"));
+        assert!(k.contains("\nkey-mgmt=wpa-psk\n"));
+        let open = wifi_keyfile("c", "u", "wlan0", &Wifi { ssid: "Maison", psk: "", key_mgmt: "wpa-psk" });
+        assert!(open.contains("\nssid=Maison\n") && !open.contains("wifi-security"));
+        assert_eq!(key_mgmt_for("WPA3"), "sae");
+        assert_eq!(key_mgmt_for("WPA2 WPA3"), "wpa-psk");
+        assert_eq!(key_mgmt_for("WPA1 WPA2"), "wpa-psk");
+    }
+
+    #[test]
+    fn terse_split_and_validation() {
+        assert_eq!(nm_split(r"my\:net:80:WPA2"), vec!["my:net", "80", "WPA2"]);
+        assert!(cidr_ok("192.168.1.50/24") && !cidr_ok("192.168.1.50") && !cidr_ok("1.2.3.4/33"));
+        assert!(ip_ok("10.0.0.1") && !ip_ok("10.0.0.256") && !ip_ok("10.0.0"));
+    }
 }

@@ -15,6 +15,7 @@ mod services;
 mod setup;
 mod system;
 mod update;
+mod util;
 mod vdm;
 mod version;
 

@@ -123,6 +123,9 @@ pub struct Answers {
     pub hostname: String,
     pub tz: String,
     pub root_password: String,
+    /// `virtua` shell user. Empty = same as root (`shell_same_as_root`).
+    pub shell_password: String,
+    pub shell_same_as_root: bool,
     pub admin_password: String,
     pub disk: String,
     // ── Network ──────────────────────────────────────────────────────────────
@@ -150,7 +153,7 @@ impl Answers {
             "ui_lang={}\nlang_code={}\nkeymap={}\nhostname={}\ntz={}\ndisk={}\n\
              net_iface={}\nnet_kind={}\nwifi_ssid={}\nwifi_password={}\n\
              net_method={}\nnet_address={}\nnet_gateway={}\nnet_dns={}\n\
-             root_password={}\nadmin_password={}\n",
+             root_password={}\nshell_password={}\nadmin_password={}\n",
             self.ui_lang,
             self.lang_code,
             self.keymap,
@@ -166,6 +169,7 @@ impl Answers {
             self.net_gateway,
             self.net_dns,
             self.root_password,
+            if self.shell_same_as_root { "" } else { &self.shell_password },
             self.admin_password,
         )
     }
@@ -174,6 +178,16 @@ impl Answers {
 // ── Network model ───────────────────────────────────────────────────────────
 
 /// DHCP vs static address assignment.
+/// Password of the `virtua` shell user: its own (default) or the root one.
+pub const SHELL_PW_MODES_EN: &[Choice] = &[
+    Choice { value: "separate", label: "Separate password (recommended)" },
+    Choice { value: "root", label: "Same password as root" },
+];
+pub const SHELL_PW_MODES_FR: &[Choice] = &[
+    Choice { value: "separate", label: "Mot de passe distinct (recommandé)" },
+    Choice { value: "root", label: "Même mot de passe que root" },
+];
+
 pub const NET_METHODS: &[Choice] = &[
     Choice { value: "dhcp", label: "Automatique (DHCP)" },
     Choice { value: "static", label: "IP fixe (manuelle)" },
@@ -347,7 +361,7 @@ pub fn scan_wifi(dev: &str) -> Vec<WifiNet> {
             secured,
         });
     }
-    nets.sort_by(|a, b| b.signal.cmp(&a.signal));
+    nets.sort_by_key(|n| std::cmp::Reverse(n.signal));
     nets
 }
 
@@ -376,7 +390,46 @@ pub fn dns_list_ok(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    s.split(|c| c == ',' || c == ' ')
+    s.split([',', ' '])
         .filter(|p| !p.trim().is_empty())
-        .all(|p| ip_ok(p))
+        .all(ip_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policies() {
+        assert!(password_ok("abcdefghijk1") && !password_ok("short1") && !password_ok("abcdefghijkl"));
+        assert!(hostname_ok("node-1") && !hostname_ok("-node") && !hostname_ok("Node") && !hostname_ok(""));
+        assert!(cidr_ok("192.168.1.50/24") && !cidr_ok("192.168.1.50/33") && !cidr_ok("192.168.1.50"));
+        assert!(dns_list_ok("") && dns_list_ok("1.1.1.1, 8.8.8.8") && !dns_list_ok("1.1.1.1;x"));
+        assert_eq!(nm_split(r"my\:net:80:WPA2"), vec!["my:net", "80", "WPA2"]);
+    }
+
+    /// The backend splits each line on the FIRST '=' only, so values may end
+    /// with (or contain) '=' — a password ending in '=' used to be truncated.
+    #[test]
+    fn conf_keeps_equals_in_values() {
+        let ans = Answers {
+            root_password: "Abc=def=12345=".into(),
+            admin_password: "==x==".into(),
+            shell_password: "Shell=pw=1234".into(),
+            ..Answers::default()
+        };
+        let conf = ans.to_conf();
+        assert!(conf.ends_with('\n'));
+        let get = |key: &str| {
+            conf.lines()
+                .find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+        };
+        assert_eq!(get("root_password").as_deref(), Some("Abc=def=12345="));
+        assert_eq!(get("admin_password").as_deref(), Some("==x=="));
+        assert_eq!(get("shell_password").as_deref(), Some("Shell=pw=1234"));
+        assert_eq!(conf.lines().count(), 17);
+        // "same as root" never sends a stale separate password.
+        let same = Answers { shell_same_as_root: true, ..ans.clone() }.to_conf();
+        assert!(same.lines().any(|l| l == "shell_password="));
+    }
 }

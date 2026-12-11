@@ -21,7 +21,13 @@ mkdir -p "${MARKER_DIR}"
 # written by the 0400-virtua hook. Without the AUXINUX_ prefix the API silently
 # falls back to the dev secret and warns at every boot.
 if [[ -f "${ENV_FILE}" ]] && grep -q "__REGENERATE_ON_FIRST_BOOT__" "${ENV_FILE}"; then
-    NEW_SECRET="$(openssl rand -hex 48)"
+    # Never leave the well-known placeholder in place: without openssl, read
+    # the kernel CSPRNG directly.
+    NEW_SECRET="$(openssl rand -hex 48 2>/dev/null || true)"
+    if [[ ! "${NEW_SECRET}" =~ ^[0-9a-f]{96}$ ]]; then
+        NEW_SECRET="$(head -c 48 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
+    fi
+    [[ "${NEW_SECRET}" =~ ^[0-9a-f]{96}$ ]] || { log "FATAL: could not generate a session secret"; exit 1; }
     sed -i "s|__REGENERATE_ON_FIRST_BOOT__|${NEW_SECRET}|" "${ENV_FILE}"
     chmod 0600 "${ENV_FILE}"
     log "Unique AUXINUX_SESSION_SECRET generated."

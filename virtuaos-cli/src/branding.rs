@@ -8,9 +8,8 @@
 //! (Before 1.0.4 the cli stamped its own constant, so publishing a cli could
 //! move every host forward — or back — regardless of the OS release.)
 //!
-//! KEEP IN SYNC (bump together every release) with:
-//!   • VirtuaOS/VERSION
-//!   • VirtuaOS/build.sh                          (VIRTUAOS_VERSION)
+//! KEEP IN SYNC (bump together every release) with VirtuaOS/VERSION — the
+//! single source of truth read by build.sh, whose `--validate` fails on drift:
 //!   • VirtuaOS/livecd/config.sh                  (--iso-volume / --image-name)
 //!   • VirtuaOS/livecd/hooks/normal/0100-branding.hook.chroot (VIRTUAOS_VERSION)
 //!   • VirtuaOS/livecd/bootloaders/grub-{pc,efi}/grub.cfg (menu labels + volume label)
@@ -26,7 +25,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Fallback release string when the host has no version marker.
-pub const VIRTUAOS_RELEASE: &str = "1.0.4-BETA";
+pub const VIRTUAOS_RELEASE: &str = "1.0.5-BETA";
 
 const ISSUE_BANNER: &str = r#"
   ██╗   ██╗██╗██████╗ ████████╗██╗   ██╗ █████╗  ██████╗ ███████╗
@@ -69,7 +68,7 @@ fn ensure_os_release_diverted() {
 
 /// (Re)write the release-identity files from the version marker. Idempotent; root only.
 pub fn apply() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
+    if !crate::util::is_root() {
         bail!("this must run as root (apply-branding)");
     }
     let v = current_release();

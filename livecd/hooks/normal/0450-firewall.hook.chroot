@@ -31,8 +31,14 @@ if [[ ! -f /etc/virtuaos/firewall.conf ]]; then
 # the effective sshd port is always added):
 ALLOW_TCP="22 80 443 8441 3390:3489"
 ALLOW_UDP=""
-# Guest bridges (DHCP/DNS served by the host to VMs / LXC / Docker):
-TRUSTED_IFACES="virbr+ lxcbr+ docker0 br-+"
+# Guest bridges: VMs / LXC / containers only reach the host's DHCP + DNS (and
+# the public ports above), not every port of the hypervisor.
+GUEST_IFACES="virbr+ lxcbr+ docker0 br-+"
+# Extra host ports reachable from the guests, e.g. GUEST_TCP="2049" (NFS):
+GUEST_TCP=""
+GUEST_UDP=""
+# Interfaces allowed on ALL ports (dedicated cluster / storage NIC), e.g. "eth1":
+TRUSTED_IFACES=""
 # Networks allowed on ALL ports (other cluster nodes, admin LAN), e.g.
 # TRUSTED_SOURCES="10.0.0.0/24 192.168.1.10"
 TRUSTED_SOURCES=""

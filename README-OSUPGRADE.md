@@ -93,7 +93,8 @@ target release without reinstalling from scratch.
 
 ### `version`
 
-Required. Must match the target folder name. Example:
+Required (a signed manifest without it is refused since virtuaos-cli 0.1.13).
+Must match the target folder name. Example:
 
 ```json
 "version": "1.0.1"
@@ -179,9 +180,11 @@ Fields:
 - `path`: destination path on the host
 - `dest`: alias of `path` for compatibility
 - `mode`: optional file mode like `0644` or `0755`
-- `sha256`: optional expected SHA-256 (hex) of the downloaded file; a mismatch
-  aborts the upgrade. Recommended for every entry (the signed manifest then
-  pins the exact content of every file)
+- `sha256`: expected SHA-256 (hex) of the downloaded file. **Required** since
+  virtuaos-cli 0.1.13: an entry without it, or a mismatch, aborts the upgrade
+  (the signed manifest then pins the exact content of every file). Only
+  `--allow-unsigned` accepts an entry without `sha256`.
+  `releases/sign-release.sh` fills it in
 
 Use this for configs, service files, shell scripts that will be executed later,
 or any other payload that should exist on disk before another step uses it.
@@ -224,7 +227,8 @@ Fields:
 - `cwd`: optional working directory used when running the script
 - `mode`: optional file mode, default `0755`
 - `description`: optional log line shown before execution
-- `sha256`: optional expected SHA-256 (hex) of the script
+- `sha256`: expected SHA-256 (hex) of the script — **required**, same rule as
+  for `files`
 
 Example:
 

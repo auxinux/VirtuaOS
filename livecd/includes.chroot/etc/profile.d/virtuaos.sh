@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  VirtuaOS — Dynamic login message
-#  Displayed every time a user logs in (SSH or console)
+#  Displayed when a user logs in INTERACTIVELY (SSH or console)
 # =============================================================================
+
+# /etc/profile sources this file for EVERY login shell: sh/dash (the [[ ]]
+# below is bash-only) and non-interactive ones (`su - user -c …`, `bash -lc …`
+# as used by `vos os upgrade`, cron wrappers) where a banner on stdout corrupts
+# the command output. Show it to interactive bash sessions only.
+[ -n "${BASH_VERSION:-}" ] || return 0
+case "$-" in *i*) ;; *) return 0 ;; esac
+
+# Everything runs inside a function so no helper variable leaks into the
+# user's shell environment.
+__virtuaos_banner() {
+    local C_BLUE C_CYAN C_GREEN C_RED C_YELLOW C_BOLD C_DIM C_NC
+    local _IP _UPTIME _LOAD _MEM_TOTAL _MEM_FREE _DISK _VIRTUA_PORT _VIRTUAOS_VERSION
+    local _API_STATUS _RUNNER_STATUS _VIRTUA_BADGE _RUNNER_BADGE _FIRSTBOOT_DONE
 
 # Colors (only if interactive terminal)
 if [[ -t 1 ]]; then
@@ -20,8 +34,11 @@ else
 fi
 
 # Collect system info
-_IP="$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1 || echo 'N/A')"
-_UPTIME="$(uptime -p 2>/dev/null | sed 's/^up //' || echo 'N/A')"
+# (`cmd | filter || echo N/A` never falls back: the status is the filter's.)
+_IP="$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)"
+_IP="${_IP:-N/A}"
+_UPTIME="$(uptime -p 2>/dev/null | sed 's/^up //')"
+_UPTIME="${_UPTIME:-N/A}"
 _LOAD="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo 'N/A')"
 _MEM_TOTAL="$(awk '/MemTotal/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo '?')"
 _MEM_FREE="$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo '?')"
@@ -75,8 +92,8 @@ echo -e "    ${C_BOLD}Memory${C_NC}       : ${_MEM_FREE} MB free / ${_MEM_TOTAL}
 echo -e "    ${C_BOLD}Disk (/)${C_NC}     : ${_DISK}"
 echo ""
 echo -e "  ${C_DIM}Virtua Panel${C_NC}"
-echo -e "    ${C_BOLD}API${C_NC}          : $(eval echo -e \"\${_VIRTUA_BADGE}\")"
-echo -e "    ${C_BOLD}Runner${C_NC}       : $(eval echo -e \"\${_RUNNER_BADGE}\")"
+echo -e "    ${C_BOLD}API${C_NC}          : ${_VIRTUA_BADGE}"
+echo -e "    ${C_BOLD}Runner${C_NC}       : ${_RUNNER_BADGE}"
 echo -e "    ${C_BOLD}Web UI${C_NC}       : ${C_CYAN}http://${_IP}:${_VIRTUA_PORT}${C_NC}"
 echo -e "    ${C_BOLD}HTTPS${C_NC}        : ${C_CYAN}https://${_IP}${C_NC}  (configure SSL in Settings)"
 
@@ -92,3 +109,6 @@ echo -e "    ${C_CYAN}virtuaos-status${C_NC}   — detailed system status"
 echo -e "    ${C_CYAN}journalctl -fu auxinuxvirtual-api${C_NC}   — Virtua API logs"
 echo -e "    ${C_CYAN}journalctl -fu auxinuxvirtual-runner${C_NC} — Runner logs"
 echo ""
+}
+__virtuaos_banner
+unset -f __virtuaos_banner

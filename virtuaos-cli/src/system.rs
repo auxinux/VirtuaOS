@@ -42,8 +42,14 @@ pub fn os_pretty_name() -> String {
         .unwrap_or_else(|| "VirtuaOS".into())
 }
 
+/// Running kernel release (`uname -r`), read from procfs — no process spawn.
 pub fn kernel_release() -> String {
-    capture("uname", &["-r"]).unwrap_or_else(|| "unknown".into())
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| capture("uname", &["-r"]))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Installed VirtuaOS version, preferring the `/etc/virtuaos-version` stamp

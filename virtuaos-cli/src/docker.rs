@@ -7,17 +7,18 @@
 use anyhow::{bail, Context, Result};
 use owo_colors::OwoColorize;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SOCK_PATH: &str = "/run/auxinuxvirtual.sock";
+/// Longest silence tolerated from the runner (progress lines reset it): a dead
+/// runner must not hang the CLI forever, but pulls / prunes can be slow.
+const RUNNER_READ_TIMEOUT: Duration = Duration::from_secs(900);
+const RUNNER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn require_root() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("Docker management requires root. Run this command with sudo");
-    }
-    Ok(())
+    crate::util::require_root("Docker management requires root. Run this command with sudo")
 }
 
 /// Send one request to the runner socket and return its `result` value.
@@ -35,6 +36,8 @@ fn call_runner(action: &str, params: Value) -> Result<Value> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let id = format!("vos-{}-{nanos}", std::process::id());
+    stream.set_read_timeout(Some(RUNNER_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(RUNNER_WRITE_TIMEOUT))?;
 
     let req = json!({ "id": id, "action": action, "params": params });
     let mut line = serde_json::to_string(&req)?;
@@ -44,7 +47,14 @@ fn call_runner(action: &str, params: Value) -> Result<Value> {
 
     let reader = BufReader::new(stream.try_clone()?);
     for raw in reader.lines() {
-        let raw = raw?;
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => bail!(
+                "runner did not answer within {} s (action: {action})",
+                RUNNER_READ_TIMEOUT.as_secs()
+            ),
+            Err(e) => return Err(e.into()),
+        };
         let v: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => continue,
@@ -157,10 +167,25 @@ pub fn stats(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Quote one argument for the runner's command splitter (splits on spaces,
+/// `'…'` and `"…"` group, no backslash escapes): without this, an argument
+/// holding a space or a quote was re-split or mangled on the other side
+/// (`vos docker exec c sh -c "echo a b"` ran `sh -c echo a b`).
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\'', '"']) {
+        return arg.to_string();
+    }
+    // '…' around everything; a literal ' is emitted as "'" between two groups.
+    arg.split('\'')
+        .map(|part| format!("'{part}'"))
+        .collect::<Vec<_>>()
+        .join("\"'\"")
+}
+
 /// `vos docker exec <id> <cmd...>` — run a command inside a container.
 pub fn exec(id: &str, command: &[String]) -> Result<()> {
     require_root()?;
-    let cmd = command.join(" ");
+    let cmd = command.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
     let result = call_runner("docker_exec", json!({ "id": id, "command": cmd }))?;
     let stdout = result.get("stdout").and_then(|x| x.as_str()).unwrap_or("");
     let stderr = result.get("stderr").and_then(|x| x.as_str()).unwrap_or("");
@@ -195,4 +220,38 @@ pub fn prune(target: &str) -> Result<()> {
     }
     println!("{}", "prune complete".green());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_arg;
+
+    /// The runner's splitter (apps/runner/src/handlers/docker.ts, splitCommandArgs).
+    fn runner_split(cmd: &str) -> Vec<String> {
+        let (mut args, mut cur, mut single, mut double) = (Vec::new(), String::new(), false, false);
+        for c in cmd.chars() {
+            match c {
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                ' ' if !single && !double => {
+                    if !cur.is_empty() {
+                        args.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            args.push(cur);
+        }
+        args
+    }
+
+    #[test]
+    fn exec_arguments_survive_the_runner_split() {
+        let argv = ["sh", "-c", "echo 'a  b' \"c\" && ls -l /tmp", "it's", "plain", "x\ty"];
+        let line = argv.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+        assert_eq!(runner_split(&line), argv);
+        assert_eq!(quote_arg("plain"), "plain");
+    }
 }

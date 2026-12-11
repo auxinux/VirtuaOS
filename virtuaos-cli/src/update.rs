@@ -1,8 +1,8 @@
 //! The updater: apt orchestration + Virtua service restart.
 
+use crate::util::{self, confirm};
 use anyhow::{bail, Context, Result};
 use owo_colors::OwoColorize;
-use std::io::{self, Write};
 use std::process::Command;
 
 /// Virtua services to restart after the panel package is upgraded.
@@ -12,11 +12,7 @@ const VIRTUA_UNITS: &[&str] = &[
 ];
 
 fn require_root() -> Result<()> {
-    // geteuid() is always safe to call.
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("this command must be run as root (try: sudo virtuaos update)");
-    }
-    Ok(())
+    util::require_root("this command must be run as root (try: sudo virtuaos update)")
 }
 
 /// Run a command with inherited stdio (so apt's own progress shows through).
@@ -150,15 +146,4 @@ pub fn run(check: bool, yes: bool) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn confirm(prompt: &str) -> Result<bool> {
-    print!("{prompt} [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_lowercase().as_str(),
-        "y" | "yes" | "o" | "oui"
-    ))
 }

@@ -1,9 +1,10 @@
 //! The wizard: state machine, key handling, and ratatui rendering.
 
-use crate::install::{read_progress, spawn_backend, stop_backend, write_conf, Progress};
+use crate::install::{read_progress, remove_conf, spawn_backend, stop_backend, write_conf, Progress};
 use crate::model::{
     cidr_ok, detect_disks, detect_ifaces, dns_list_ok, hostname_ok, ip_ok, password_ok, scan_wifi,
-    Answers, Choice, Disk, NetIface, WifiNet, KEYMAPS, LOCALES, NET_METHODS, TIMEZONES, UI_LANGS,
+    Answers, Choice, Disk, NetIface, WifiNet, KEYMAPS, LOCALES, NET_METHODS, SHELL_PW_MODES_EN,
+    SHELL_PW_MODES_FR, TIMEZONES, UI_LANGS,
 };
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -29,6 +30,9 @@ pub enum Step {
     NetMethod,
     NetStatic,
     RootPwd,
+    /// `virtua` shell user: separate password or the root one.
+    ShellPwdMode,
+    ShellPwd,
     AdminPwd,
     Disk,
     Confirm,
@@ -41,7 +45,7 @@ pub enum Step {
 /// Full linear walk-through. Steps that don't apply to the current answers
 /// (WiFi steps on a wired NIC, the static-IP form under DHCP, the whole network
 /// section when no NIC is present) are skipped by `applies()`.
-const FLOW: [Step; 14] = [
+const FLOW: [Step; 16] = [
     Step::UiLang,
     Step::Locale,
     Step::Keyboard,
@@ -53,6 +57,8 @@ const FLOW: [Step; 14] = [
     Step::NetMethod,
     Step::NetStatic,
     Step::RootPwd,
+    Step::ShellPwdMode,
+    Step::ShellPwd,
     Step::AdminPwd,
     Step::Disk,
     Step::Confirm,
@@ -149,6 +155,8 @@ impl App {
             Step::Keyboard => KEYMAPS,
             Step::Timezone => TIMEZONES,
             Step::NetMethod => NET_METHODS,
+            Step::ShellPwdMode if self.fr() => SHELL_PW_MODES_FR,
+            Step::ShellPwdMode => SHELL_PW_MODES_EN,
             _ => &[],
         }
     }
@@ -172,6 +180,7 @@ impl App {
             Step::WifiPass => self.ans.net_kind == "wifi" && self.wifi_secured,
             Step::NetMethod => !self.ifaces.is_empty(),
             Step::NetStatic => !self.ifaces.is_empty() && self.ans.net_method == "static",
+            Step::ShellPwd => !self.ans.shell_same_as_root,
             _ => true,
         }
     }
@@ -215,6 +224,7 @@ impl App {
             }
             Step::WifiPass => self.input = self.ans.wifi_password.clone(),
             Step::NetMethod => self.sel = self.find(NET_METHODS, &self.ans.net_method),
+            Step::ShellPwdMode => self.sel = usize::from(self.ans.shell_same_as_root),
             Step::NetStatic => {
                 self.field_idx = 0;
                 self.input = self.ans.net_address.clone();
@@ -273,11 +283,12 @@ impl App {
             | Step::Disk
             | Step::NetIface
             | Step::WifiScan
-            | Step::NetMethod => self.key_menu(key),
+            | Step::NetMethod
+            | Step::ShellPwdMode => self.key_menu(key),
             Step::WifiPass => self.key_wifi_pass(key),
             Step::NetStatic => self.key_static(key),
             Step::Hostname => self.key_hostname(key),
-            Step::RootPwd | Step::AdminPwd => self.key_password(key),
+            Step::RootPwd | Step::ShellPwd | Step::AdminPwd => self.key_password(key),
             Step::Confirm => self.key_confirm(key),
             Step::Installing => Action::None,
             Step::Done => match key.code {
@@ -352,6 +363,12 @@ impl App {
                     Step::NetMethod => {
                         self.ans.net_method = NET_METHODS[self.sel].value.to_string()
                     }
+                    Step::ShellPwdMode => {
+                        self.ans.shell_same_as_root = self.menu()[self.sel].value == "root";
+                        if self.ans.shell_same_as_root {
+                            self.ans.shell_password.clear();
+                        }
+                    }
                     _ => {}
                 }
                 self.next();
@@ -370,16 +387,18 @@ impl App {
                 self.input.pop();
             }
             KeyCode::Enter => {
-                // WPA PSK must be 8-63 chars; only enforced when the network is
-                // secured (we never reach this step for an open network).
-                if self.input.chars().count() >= 8 {
+                // WPA PSK must be 8-63 chars (a longer one makes NetworkManager
+                // reject the whole profile: no network at first boot); only
+                // enforced when the network is secured (we never reach this
+                // step for an open network).
+                if (8..=63).contains(&self.input.chars().count()) {
                     self.ans.wifi_password = self.input.clone();
                     self.next();
                 } else {
                     self.err = self
                         .t(
-                            "WiFi password must be at least 8 characters.",
-                            "Le mot de passe WiFi doit comporter au moins 8 caractères.",
+                            "WiFi password must be 8 to 63 characters.",
+                            "Le mot de passe WiFi doit comporter de 8 à 63 caractères.",
                         )
                         .to_string();
                 }
@@ -527,10 +546,22 @@ impl App {
                 PwPhase::Confirm => {
                     if self.input == self.input2 {
                         let pw = self.input.clone();
-                        if self.step == Step::RootPwd {
-                            self.ans.root_password = pw;
-                        } else {
-                            self.ans.admin_password = pw;
+                        if self.step == Step::ShellPwd && pw == self.ans.root_password {
+                            self.err = self
+                                .t(
+                                    "Same as the root password — go back (Esc) and pick \"Same password as root\".",
+                                    "Identique au mot de passe root — revenez (Esc) et choisissez « Même mot de passe que root ».",
+                                )
+                                .to_string();
+                            self.pw_phase = PwPhase::Enter;
+                            self.input.clear();
+                            self.input2.clear();
+                            return Action::None;
+                        }
+                        match self.step {
+                            Step::RootPwd => self.ans.root_password = pw,
+                            Step::ShellPwd => self.ans.shell_password = pw,
+                            _ => self.ans.admin_password = pw,
                         }
                         self.next();
                     } else {
@@ -583,6 +614,9 @@ impl App {
                 self.step = Step::Installing;
             }
             Err(e) => {
+                // The backend never ran, so nobody removed the answers file:
+                // do not leave the plaintext passwords behind in /run.
+                remove_conf();
                 self.fail_msg = format!("{e:#}");
                 self.enter_step(Step::Failed);
             }
@@ -720,7 +754,7 @@ impl App {
             Step::Keyboard => 1,
             Step::Hostname | Step::Timezone => 2,
             Step::NetIface | Step::WifiScan | Step::WifiPass | Step::NetMethod | Step::NetStatic => 3,
-            Step::RootPwd | Step::AdminPwd => 4,
+            Step::RootPwd | Step::ShellPwdMode | Step::ShellPwd | Step::AdminPwd => 4,
             Step::Disk => 5,
             _ => 6,
         }
@@ -729,16 +763,19 @@ impl App {
     /// Route to the step-specific drawing function.
     fn draw_content(&mut self, f: &mut Frame, area: Rect) {
         match self.step {
-            Step::UiLang | Step::Locale | Step::Keyboard | Step::Timezone | Step::NetMethod => {
-                self.draw_menu(f, area)
-            }
+            Step::UiLang
+            | Step::Locale
+            | Step::Keyboard
+            | Step::Timezone
+            | Step::NetMethod
+            | Step::ShellPwdMode => self.draw_menu(f, area),
             Step::Disk => self.draw_disk(f, area),
             Step::NetIface => self.draw_net_iface(f, area),
             Step::WifiScan => self.draw_wifi_scan(f, area),
             Step::WifiPass => self.draw_wifi_pass(f, area),
             Step::NetStatic => self.draw_static(f, area),
             Step::Hostname => self.draw_hostname(f, area),
-            Step::RootPwd | Step::AdminPwd => self.draw_password(f, area),
+            Step::RootPwd | Step::ShellPwd | Step::AdminPwd => self.draw_password(f, area),
             Step::Confirm => self.draw_confirm(f, area),
             Step::Installing => self.draw_installing(f, area),
             Step::Done => self.draw_done(f, area),
@@ -759,6 +796,10 @@ impl App {
             Step::Keyboard => self.t("Keyboard layout", "Disposition du clavier"),
             Step::Timezone => self.t("Timezone", "Fuseau horaire"),
             Step::NetMethod => self.t("Addressing", "Attribution de l'adresse"),
+            Step::ShellPwdMode => self.t(
+                "Shell user virtua (sudo, docker, libvirt) — password",
+                "Utilisateur shell virtua (sudo, docker, libvirt) — mot de passe",
+            ),
             _ => "",
         };
         let items: Vec<ListItem> = self
@@ -995,10 +1036,13 @@ impl App {
     }
 
     fn draw_password(&mut self, f: &mut Frame, area: Rect) {
-        let title = if self.step == Step::RootPwd {
-            self.t("Root password (shell)", "Mot de passe root (shell)")
-        } else {
-            self.t("Admin password (web panel)", "Mot de passe admin (panneau web)")
+        let title = match self.step {
+            Step::RootPwd => self.t("Root password (shell)", "Mot de passe root (shell)"),
+            Step::ShellPwd => self.t(
+                "Password of the shell user virtua",
+                "Mot de passe de l'utilisateur shell virtua",
+            ),
+            _ => self.t("Admin password (web panel)", "Mot de passe admin (panneau web)"),
         };
         let phase_label = if self.pw_phase == PwPhase::Enter {
             self.t("Enter password:", "Entrez le mot de passe :")
@@ -1079,7 +1123,14 @@ impl App {
             row(self.t("Keyboard", "Clavier"), &self.ans.keymap),
             row(self.t("Timezone", "Fuseau"), &self.ans.tz),
             row(self.t("Network", "Réseau"), &self.net_summary()),
-            row(self.t("Shell user", "User shell"), "virtua"),
+            row(
+                self.t("Shell user", "User shell"),
+                if self.ans.shell_same_as_root {
+                    self.t("virtua (same password as root)", "virtua (même mot de passe que root)")
+                } else {
+                    self.t("virtua (separate password)", "virtua (mot de passe distinct)")
+                },
+            ),
             row(self.t("Web admin", "Admin web"), "admin"),
             Line::from(""),
             Line::from(Span::styled(
@@ -1205,7 +1256,7 @@ impl App {
     fn draw_hint(&self, f: &mut Frame, area: Rect) {
         let hint = match self.step {
             Step::UiLang | Step::Locale | Step::Keyboard | Step::Timezone | Step::Disk
-            | Step::NetIface | Step::NetMethod => self.t(
+            | Step::NetIface | Step::NetMethod | Step::ShellPwdMode => self.t(
                 "↑↓ choose   ⏎ continue   Esc back",
                 "↑↓ choisir   ⏎ continuer   Esc retour",
             ),
@@ -1218,7 +1269,7 @@ impl App {
                 "tapez · ⏎ continuer · Esc retour",
             ),
             Step::Hostname => self.t("type · ⏎ continue · Esc back", "tapez · ⏎ continuer · Esc retour"),
-            Step::RootPwd | Step::AdminPwd => self.t(
+            Step::RootPwd | Step::ShellPwd | Step::AdminPwd => self.t(
                 "type · ⏎ continue · Esc back",
                 "tapez · ⏎ continuer · Esc retour",
             ),
@@ -1275,5 +1326,85 @@ fn apply_console_keymap(keymap: &str) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+    fn typed(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter));
+    }
+    /// Render the current screen and return it as text.
+    fn screen(app: &mut App) -> String {
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn shell_password_separate_then_same_as_root() {
+        let mut app = App::new();
+        app.ans.ui_lang = "fr".into();
+        app.enter_step(Step::RootPwd);
+        typed(&mut app, "Rootpass12345");
+        typed(&mut app, "Rootpass12345");
+        assert!(app.step == Step::ShellPwdMode);
+        assert!(screen(&mut app).contains("Mot de passe distinct"));
+
+        // Default = separate password.
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.step == Step::ShellPwd);
+        // Reusing the root password here is refused (use the menu instead).
+        typed(&mut app, "Rootpass12345");
+        typed(&mut app, "Rootpass12345");
+        assert!(app.step == Step::ShellPwd && !app.err.is_empty());
+        assert!(screen(&mut app).contains("Identique au mot de passe root"));
+        typed(&mut app, "Virtuapass999");
+        typed(&mut app, "Virtuapass999");
+        assert!(app.step == Step::AdminPwd);
+        assert!(app.ans.to_conf().contains("\nshell_password=Virtuapass999\n"));
+
+        // Back to the menu, pick "same as root": the separate step is skipped.
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.step == Step::ShellPwdMode);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.step == Step::AdminPwd);
+        assert!(app.ans.to_conf().contains("\nshell_password=\n"));
+        app.enter_step(Step::Confirm);
+        assert!(screen(&mut app).contains("virtua (même mot de passe que root)"));
+    }
+
+    #[test]
+    fn every_screen_renders() {
+        let mut app = App::new();
+        for lang in ["en", "fr"] {
+            app.ans.ui_lang = lang.into();
+            for step in FLOW {
+                if step == Step::WifiScan {
+                    continue; // runs nmcli on entry
+                }
+                app.enter_step(step);
+                assert!(!screen(&mut app).trim().is_empty());
+            }
+        }
     }
 }

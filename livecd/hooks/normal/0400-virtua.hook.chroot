@@ -118,7 +118,7 @@ EOF
 cat > /etc/systemd/system/auxinuxvirtual-api.service <<EOF
 [Unit]
 Description=AuxiNux Virtua API
-After=network-online.target auxinuxvirtual-runner.service
+After=network-online.target auxinuxvirtual-runner.service virtuaos-firstboot.service
 Wants=network-online.target
 Requires=auxinuxvirtual-runner.service
 
@@ -128,6 +128,10 @@ User=root
 Group=root
 WorkingDirectory=${VIRTUA_DIR}/apps/api
 EnvironmentFile=${VIRTUA_DIR}/apps/api/.env
+# Never serve with the image-wide placeholder as session secret (it is public:
+# anyone could forge a session cookie). virtuaos-firstboot replaces it; if that
+# failed, the API stays down (retried every RestartSec) instead of running open.
+ExecStartPre=/bin/sh -c '! grep -qs "^AUXINUX_SESSION_SECRET=__REGENERATE_ON_FIRST_BOOT__" ${VIRTUA_DIR}/apps/api/.env'
 ExecStart=/usr/bin/node ${VIRTUA_DIR}/apps/api/dist/server.js
 Restart=on-failure
 RestartSec=5
@@ -315,7 +319,11 @@ LXC_DHCP_MAX="101"
 EOF
 
 # ── 11. Final ownership ──────────────────────────────────────────────────────
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${VIRTUA_DIR}" 2>/dev/null || true
+# root-owned, like Virtua's own installer and its .deb: this tree is executed
+# by the root services, so it must not be writable by the service account
+# (member of docker/libvirt) — that was a root escalation path.
+chown -R -h root:root "${VIRTUA_DIR}"
 chmod 750 "${VIRTUA_DIR}"
+chmod 0600 "${VIRTUA_DIR}/apps/api/.env"
 
 echo "[VirtuaOS] ═══ Virtua pre-build complete ═══"

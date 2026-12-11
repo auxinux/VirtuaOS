@@ -15,8 +15,14 @@
 #                                   RDP consoles published by the Virtua panel).
 #                                   The effective sshd port(s) are always added.
 #    ALLOW_UDP=""
-#    TRUSTED_IFACES="virbr+ lxcbr+ docker0 br-+"
-#                                   guest bridges (DHCP/DNS served by the host)
+#    GUEST_IFACES="virbr+ lxcbr+ docker0 br-+"
+#                                   guest bridges: VMs / LXC / containers only
+#                                   reach the host's DHCP + DNS (plus the public
+#                                   ports above) — NOT every host port
+#    GUEST_TCP="" / GUEST_UDP=""    extra host ports reachable from the guests
+#                                   (e.g. GUEST_TCP="2049" for an NFS export)
+#    TRUSTED_IFACES=""              interfaces allowed on ALL ports (a dedicated
+#                                   cluster / storage NIC, e.g. "eth1")
 #    TRUSTED_SOURCES=""             CIDRs allowed on ALL ports (cluster nodes,
 #                                   admin LAN…), e.g. "10.0.0.0/24 192.168.1.10"
 #
@@ -37,10 +43,24 @@ CHAIN="VIRTUAOS-INPUT"
 
 ALLOW_TCP="22 80 443 8441 3390:3489"
 ALLOW_UDP=""
-TRUSTED_IFACES="virbr+ lxcbr+ docker0 br-+"
+LEGACY_GUEST_IFACES="virbr+ lxcbr+ docker0 br-+"
+GUEST_IFACES="${LEGACY_GUEST_IFACES}"
+GUEST_TCP=""
+GUEST_UDP=""
+TRUSTED_IFACES=""
 TRUSTED_SOURCES=""
 # shellcheck disable=SC1090
 [[ -f "${CONF}" ]] && . "${CONF}"
+
+# Configs written before GUEST_IFACES existed list the guest bridges as fully
+# TRUSTED: every VM / container could reach every host port (rpcbind, libvirt,
+# anything bound to 0.0.0.0). An untouched legacy default is read as the guest
+# list; a customised TRUSTED_IFACES is kept as written.
+if [[ "${TRUSTED_IFACES}" == "${LEGACY_GUEST_IFACES}" ]] \
+   && ! grep -qs '^[[:space:]]*GUEST_IFACES=' "${CONF}"; then
+    echo "[virtuaos-firewall] ${CONF}: legacy TRUSTED_IFACES default now treated as GUEST_IFACES (DHCP/DNS only) — see GUEST_TCP/GUEST_UDP to open more" >&2
+    TRUSTED_IFACES=""
+fi
 
 is_v6() { [[ "$1" == *:* ]]; }
 
@@ -62,10 +82,10 @@ ssh_ports() {
 # at boot = fail-open).
 validate_conf() {
     local p i s
-    for p in ${ALLOW_TCP} ${ALLOW_UDP}; do
+    for p in ${ALLOW_TCP} ${ALLOW_UDP} ${GUEST_TCP} ${GUEST_UDP}; do
         [[ "${p}" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || { echo "invalid port '${p}' in ${CONF}" >&2; exit 1; }
     done
-    for i in ${TRUSTED_IFACES}; do
+    for i in ${TRUSTED_IFACES} ${GUEST_IFACES}; do
         [[ "${i}" =~ ^[A-Za-z0-9_.@-]+\+?$ ]] || { echo "invalid interface '${i}' in ${CONF}" >&2; exit 1; }
     done
     for s in ${TRUSTED_SOURCES}; do
@@ -87,6 +107,20 @@ chain_rules() {
     fi
     for ifc in ${TRUSTED_IFACES}; do
         echo "-A ${CHAIN} -i ${ifc} -j ACCEPT"
+    done
+    # Guest bridges: only what the host serves to its guests (dnsmasq DHCP/DNS)
+    # plus the explicit GUEST_* ports. Everything else falls through to the
+    # public rules below, then to the DROP policy.
+    for ifc in ${GUEST_IFACES}; do
+        echo "-A ${CHAIN} -i ${ifc} -p udp --dport 53 -j ACCEPT"
+        echo "-A ${CHAIN} -i ${ifc} -p tcp --dport 53 -j ACCEPT"
+        if [[ "${fam}" == 4 ]]; then
+            echo "-A ${CHAIN} -i ${ifc} -p udp --dport 67 -j ACCEPT"
+        else
+            echo "-A ${CHAIN} -i ${ifc} -p udp --dport 547 -j ACCEPT"
+        fi
+        for p in ${GUEST_TCP}; do echo "-A ${CHAIN} -i ${ifc} -p tcp --dport ${p} -j ACCEPT"; done
+        for p in ${GUEST_UDP}; do echo "-A ${CHAIN} -i ${ifc} -p udp --dport ${p} -j ACCEPT"; done
     done
     for src in ${TRUSTED_SOURCES}; do
         if [[ "${fam}" == 6 ]] && is_v6 "${src}"; then
@@ -143,17 +177,33 @@ write_rules() {
 }
 
 # Live apply: rebuild only our chain, keep every other chain (DOCKER*, LIBVIRT*)
-# intact, make sure INPUT jumps to it first, then switch the policy to DROP.
+# intact, make sure INPUT jumps to it, then switch the policy to DROP.
+#
+# The chain is swapped in ONE transaction (iptables-restore --noflush: only the
+# chain declared below is flushed and refilled, atomically). The old flush +
+# one `iptables -A` per rule left the chain empty/half-filled for a moment while
+# INPUT was already DROP — and stuck that way if a rule failed midway (the ssh
+# ports come last = lock-out).
 apply_family() {
-    local fam="$1" ipt rule
+    local fam="$1" ipt
     if [[ "${fam}" == 4 ]]; then ipt=iptables; else ipt=ip6tables; fi
     command -v "${ipt}" >/dev/null 2>&1 || return 0
-    "${ipt}" -N "${CHAIN}" 2>/dev/null || true
-    "${ipt}" -F "${CHAIN}"
-    while IFS= read -r rule; do
-        # shellcheck disable=SC2086
-        "${ipt}" ${rule}
-    done < <(chain_rules "${fam}")
+    if command -v "${ipt}-restore" >/dev/null 2>&1; then
+        {
+            echo "*filter"
+            echo ":${CHAIN} - [0:0]"
+            chain_rules "${fam}"
+            echo "COMMIT"
+        } | "${ipt}-restore" --noflush
+    else
+        local rule
+        "${ipt}" -N "${CHAIN}" 2>/dev/null || true
+        "${ipt}" -F "${CHAIN}"
+        while IFS= read -r rule; do
+            # shellcheck disable=SC2086
+            "${ipt}" ${rule}
+        done < <(chain_rules "${fam}")
+    fi
     # APPEND (not insert): the Virtua panel's AUXINUX_INPUT jump, inserted at
     # position 1, must stay first so the panel firewall wins when enabled.
     "${ipt}" -C INPUT -j "${CHAIN}" 2>/dev/null || "${ipt}" -A INPUT -j "${CHAIN}"
@@ -172,7 +222,7 @@ case "${1:-}" in
         write_rules test
         apply_family 4
         apply_family 6
-        echo "[virtuaos-firewall] applied (INPUT policy DROP; open tcp: ${ALLOW_TCP:-none}; trusted: ${TRUSTED_SOURCES:-none})"
+        echo "[virtuaos-firewall] applied (INPUT policy DROP; open tcp: ${ALLOW_TCP:-none}; guest bridges: ${GUEST_IFACES:-none}; trusted: ${TRUSTED_IFACES:-none} ${TRUSTED_SOURCES:-none})"
         ;;
     status)
         iptables -S INPUT 2>/dev/null | head -3 || true

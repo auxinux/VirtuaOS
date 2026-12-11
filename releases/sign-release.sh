@@ -4,7 +4,11 @@
 #    1. refresh every "sha256" in <ver>/upgrade.instruction from the local
 #       copies of the files/scripts it references (path under <ver>/),
 #    2. sign upgrade.instruction → upgrade.instruction.asc (detached, armored)
-#       with the repository key (the one published as virtua-archive-keyring.asc).
+#       with the repository key (the one published as virtua-archive-keyring.asc),
+#    3. sign the channel pointers release.md and DEV/release.md → .asc
+#       (virtuaos-cli ≥ 0.1.13 refuses a release.md whose .asc does not match:
+#       re-run this script after ANY edit of a release.md, and publish the .asc
+#       next to it).
 #
 #  Usage:  ./sign-release.sh 1.0.4 [GPG_KEY_ID]
 #  Then publish the whole <ver>/ folder (incl. .asc) under
@@ -48,3 +52,10 @@ gpg --batch --yes ${KEY:+--local-user "${KEY}"} --armor --detach-sign \
     --output "${DIR}/upgrade.instruction.asc" "${DIR}/upgrade.instruction"
 gpg --verify "${DIR}/upgrade.instruction.asc" "${DIR}/upgrade.instruction"
 echo "signed: ${DIR}/upgrade.instruction.asc"
+
+for md in release.md DEV/release.md; do
+    [[ -f "${md}" ]] || continue
+    gpg --batch --yes ${KEY:+--local-user "${KEY}"} --armor --detach-sign --output "${md}.asc" "${md}"
+    gpg --verify "${md}.asc" "${md}"
+    echo "signed: ${md}.asc"
+done

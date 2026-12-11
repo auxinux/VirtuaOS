@@ -53,15 +53,19 @@ libvirt_status() {
     _fail "${label}: ${C_RED}inactive${C_NC} (neither libvirtd nor virtqemud)"
 }
 
-SERVER_IP="$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1 || echo 'N/A')"
-UPTIME="$(uptime -p 2>/dev/null | sed 's/^up //' || echo 'N/A')"
+# (`cmd | filter || echo N/A` never falls back: the status is the filter's.)
+SERVER_IP="$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)"
+SERVER_IP="${SERVER_IP:-N/A}"
+UPTIME="$(uptime -p 2>/dev/null | sed 's/^up //')"
+UPTIME="${UPTIME:-N/A}"
 LOAD="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 MEM_TOTAL="$(awk '/MemTotal/ {printf "%.0f", $2/1024}' /proc/meminfo)"
 MEM_FREE="$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo)"
 MEM_USED=$(( MEM_TOTAL - MEM_FREE ))
 DISK="$(df -h / | awk 'NR==2 {print $3"/"$2" ("$5")"}')"
 KVM_STATUS="$( [[ -e /dev/kvm ]] && echo 'available' || echo 'NOT available' )"
-DOCKER_VER="$(docker --version 2>/dev/null | cut -d' ' -f3 | tr -d ',' || echo 'N/A')"
+DOCKER_VER="$(docker --version 2>/dev/null | cut -d' ' -f3 | tr -d ',')"
+DOCKER_VER="${DOCKER_VER:-N/A}"
 NODE_VER="$(node --version 2>/dev/null || echo 'N/A')"
 VIRTUA_PORT="8441"
 
