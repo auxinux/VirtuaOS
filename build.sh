@@ -397,11 +397,34 @@ _is_elf_x86_64() {
     fi
 }
 
-# Is the cargo on PATH at least version $1?
+# Does the cargo command "$2…" run and report at least version $1?
 _cargo_at_least() {
-    local have
-    have="$(cargo --version 2>/dev/null | awk '{print $2}')"
-    [[ -n "${have}" ]] && [[ "$(printf '%s\n%s\n' "$1" "${have}" | sort -V | head -1)" == "$1" ]]
+    local min="$1" have
+    shift
+    have="$("$@" --version 2>/dev/null | awk '{print $2}')"
+    [[ -n "${have}" ]] && [[ "$(printf '%s\n%s\n' "${min}" "${have}" | sort -V | head -1)" == "${min}" ]]
+}
+
+# Set CARGO_CMD to a working cargo ≥ $1: the one on PATH, apt's /usr/bin/cargo,
+# then — under sudo — the invoking user's own toolchain. A rustup proxy is
+# per-user: linked into /usr/local/bin it shadows /usr/bin/cargo and fails for
+# root ("no default is configured"), which used to drop the TUI installer.
+CARGO_CMD=()
+_find_cargo() {
+    local min="$1" c
+    CARGO_CMD=()
+    for c in "$(command -v cargo 2>/dev/null || true)" /usr/bin/cargo; do
+        if [[ -n "${c}" && -x "${c}" ]] && _cargo_at_least "${min}" "${c}"; then
+            CARGO_CMD=("${c}")
+            return 0
+        fi
+    done
+    if [[ ${EUID} -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] \
+       && _cargo_at_least "${min}" sudo -u "${SUDO_USER}" -H bash -lc 'exec cargo "$@"' cargo; then
+        CARGO_CMD=(sudo -u "${SUDO_USER}" -H bash -lc 'exec cargo "$@"' cargo)
+        return 0
+    fi
+    return 1
 }
 
 provision_installer_binary() {
@@ -426,19 +449,25 @@ provision_installer_binary() {
         # 13's cargo (1.85): take cargo from <codename>-backports when needed.
         local min_rust bpo
         min_rust="$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "${crate}/Cargo.toml")"
-        if ! _cargo_at_least "${min_rust:-0}"; then
+        local policy
+        if ! _find_cargo "${min_rust:-0}"; then
             bpo="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")-backports"
-            if apt-cache policy cargo 2>/dev/null | grep -q " ${bpo}/"; then
+            # Captured first: `apt-cache policy | grep -q` dies of SIGPIPE under
+            # pipefail, so the backports branch was never taken.
+            policy="$(apt-cache policy cargo 2>/dev/null || true)"
+            if [[ "${policy}" == *" ${bpo}/"* ]]; then
                 info "Installing cargo from ${bpo} (installer needs Rust ≥ ${min_rust})…"
-                apt-get install -y -t "${bpo}" cargo >/dev/null 2>&1 || true
-            elif ! command -v cargo >/dev/null 2>&1; then
+                apt-get install -y -t "${bpo}" cargo >/dev/null 2>&1 || warn "apt-get install -t ${bpo} cargo failed"
+            elif [[ ! -x /usr/bin/cargo ]]; then
                 info "Installing cargo for the installer build…"
                 apt-get install -y cargo >/dev/null 2>&1 || true
             fi
-            _cargo_at_least "${min_rust:-0}" || warn "cargo $(cargo --version 2>/dev/null | awk '{print $2}') < ${min_rust}: enable ${bpo} once (deb http://deb.debian.org/debian ${bpo} main), or use Docker"
+            _find_cargo "${min_rust:-0}" \
+                || warn "no working cargo ≥ ${min_rust}: enable ${bpo} once (deb http://deb.debian.org/debian ${bpo} main), or use Docker"
         fi
-        if _cargo_at_least "${min_rust:-0}"; then
-            if ( cd "${crate}" && cargo build --release --locked ); then
+        if [[ ${#CARGO_CMD[@]} -gt 0 ]]; then
+            info "Building installer with ${CARGO_CMD[*]} ($("${CARGO_CMD[@]}" --version 2>/dev/null))"
+            if "${CARGO_CMD[@]}" build --release --locked --manifest-path "${crate}/Cargo.toml"; then
                 rebuilt=1
             else
                 warn "native cargo build of installer failed"
