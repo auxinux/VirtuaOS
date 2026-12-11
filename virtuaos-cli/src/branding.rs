@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Fallback release string when the host has no version marker.
-pub const VIRTUAOS_RELEASE: &str = "1.0.5-BETA";
+pub const VIRTUAOS_RELEASE: &str = "1.0.5";
 
 const ISSUE_BANNER: &str = r#"
   ██╗   ██╗██╗██████╗ ████████╗██╗   ██╗ █████╗  ██████╗ ███████╗

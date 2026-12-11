@@ -1,12 +1,12 @@
 {
-  "version": "1.0.5-BETA",
+  "version": "1.0.5",
   "messages": [
-    "Mise à jour VirtuaOS 1.0.5-BETA (canal DEV).",
+    "Mise à jour VirtuaOS 1.0.5.",
     "Pare-feu : les ponts invités (VM, LXC, conteneurs) n'atteignent plus que le DHCP/DNS de l'hôte",
     "et les ports publics. Pour ouvrir d'autres ports aux invités : GUEST_TCP / GUEST_UDP dans",
     "/etc/virtuaos/firewall.conf, puis 'virtuaos-firewall apply' (sauvegarde : firewall.conf.bak-1.0.5).",
     "Virtua : l'API refuse de démarrer avec le secret de session provisoire ; /opt/auxinux-virtua appartient à root.",
-    "virtuaos-cli 0.1.13 : sha256 et version obligatoires dans les manifestes signés, release.md signé vérifié."
+    "virtuaos-cli ≥ 0.1.13 : sha256 et version obligatoires dans les manifestes signés, release.md signé vérifié."
   ],
   "aptUpdate": true,
   "aptInstall": [
@@ -51,7 +51,7 @@
     },
     {
       "description": "Écrire le marqueur de version VirtuaOS",
-      "run": "printf '%s\\n' '1.0.5-BETA' > /etc/virtuaos-version"
+      "run": "printf '%s\\n' '1.0.5' > /etc/virtuaos-version"
     },
     {
       "description": "Réappliquer le branding (os-release protégé contre base-files)",

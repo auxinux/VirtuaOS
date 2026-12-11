@@ -1,6 +1,10 @@
 # VirtuaOS releases (DEV / pre-release channel)
 
-latest: 1.0.5-BETA
+latest: 1.0.5
+
+## 1.0.5
+
+Final release, same content as 1.0.5-BETA (now also on the PROD channel).
 
 ## 1.0.5-BETA
 
